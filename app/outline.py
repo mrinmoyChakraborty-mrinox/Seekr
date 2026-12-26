@@ -839,7 +839,7 @@ def build(html, req, final_url, *, document=False, after_render=False):
     stream = list(
         normalize(root, statuses if soup.find(attrs={"data-status": True}) else None)
     )
-    snapshot = Snapshot(stream, {}, warnings, published_on, published_on=published_on)
+    snapshot = Snapshot(stream, {}, warnings, published_on=published_on)
     scope = (
         hmac.digest(_KEY, req.account.model_dump_json().encode(), "sha256").hex()
         if req.account
