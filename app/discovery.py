@@ -316,7 +316,9 @@ def focused_searches(query):
     if ANNUAL.search(query.casefold()):
         return query, None
     notes = bool(re.search(r"\brelease notes?\b|\bchangelog\b", query, re.I))
-    history = history_intent(terms) and bool(terms & {"born", "birth"})
+    history = bool(terms & {"born", "birth"}) and (
+        history_intent(terms) or any(re.search(pattern, query, re.I) for pattern in PERSON_LINKS)
+    )
     if not (notes or history):
         return query, None
     # Preserve quoted spans and identifiers, including punctuation in versions.
@@ -331,7 +333,7 @@ def focused_searches(query):
         if terms & {"latest", "current", "stable", "newest", "version"}:
             return base + " official release", manual
         return manual, None
-    base = " ".join(t for t in focus if t.lower() not in {"born", "birth"})
+    base = " ".join(t for t in focus if t.lower() not in {"born", "birth", "he", "she", "they"})
     if not base:
         return query, None
     return base + " history archives", base + " biography date of birth"
@@ -390,19 +392,67 @@ def missing_role_search(query, role, results):
     return f"{subject} official {hint}"
 
 
-def linked_name(results):
-    # Only reuse a short name explicitly tied to a relationship. Never copy
-    # commands, arbitrary snippet text, or URLs into a provider request.
-    name = r"([A-Z][a-zA-Z'\u2019-]+(?: [A-Z][a-zA-Z'\u2019-]+){1,3})"
-    relation = r"(?i:designed|built|invented|founded|created|written)"
-    for row in results[:5]:
+# Keep the direction of each relationship explicit. The words after
+# "architect of" normally describe the building, not the architect.
+PERSON_LINKS = {
+    r"\bnamed (?:after|for|in honou?r of)\b": r"named (?:after|for|in honou?r of)",
+    r"\bdedicated\b": r"dedicated to",
+    r"\bdiscover(?:ed|er)\b": r"discovered by",
+    r"\b(?:daughter|son) of\b": r"(?:daughter|son) of",
+    r"\b(?:shared?|co[- ]?laureate)\b": (
+        r"shared (?:the |a )?(?:[\w-]+ ){0,5}prize with|co[- ]?laureate(?: was| is|:| with)?"
+    ),
+    r"\b(?:architect|design(?:ed|er))\b": r"designed by|architect of [^.!?;\n]{1,90}? (?:was|is)",
+    **{rf"\b{verb}\b": rf"{verb} by" for verb in ("built", "invented", "founded", "created", "written")},
+}
+
+
+def linked_name(results, query=""):
+    links = [link for pattern, link in PERSON_LINKS.items() if re.search(pattern, query, re.I)]
+    relation = "|".join(links or PERSON_LINKS.values())
+    # Allow short descriptors before the name without sending them to Tavily.
+    prefix = (r"(?:(?i:the|a|an|late|famous|renowned|dr\.?|prof\.?|sir|professor|"
+              r"astronomer|scientist|physicist|mathematician|engineer|explorer|"
+              r"architect|historian|writer|poet|artist|doctor|president)\s+){0,4}")
+    name = r"([A-Z][a-zA-Z'\u2019-]+(?: (?:[A-Z]\.\s*){0,3}[A-Z][a-zA-Z'\u2019-]+){1,3})"
+    patterns = [re.compile(rf"\b(?i:{relation})\s+{prefix}{name}\b")]
+    if not links or re.search(r"\b(?:architect|design(?:ed|er))\b", query, re.I):
+        patterns.append(re.compile(rf"\b{name}(?i:(?:,| was| is)? (?:the )?architect of)\b"))
+    if not links or re.search(r"\bco[- ]?laureate\b", query, re.I):
+        patterns.append(re.compile(rf"\b{name}(?i: (?:was|is) (?:a |the )?co[- ]?laureate)\b"))
+    child = re.search(r"\b(?:the )?(daughter|son) of ([A-Z][\w'-]+(?: [A-Z][\w'-]+){1,3})", query)
+    if child:
+        # When the parent is supplied, the child is the missing entity.
+        parent = re.escape(child[2])
+        patterns = [
+            re.compile(rf"\b{name}(?:,| was| is)? (?:the )?{child[1]} of {parent}\b"),
+            re.compile(rf"\b{child[1]} of {parent} (?:was|is) {name}\b"),
+        ]
+    candidates = set()
+    for row in results:
         if listing(identity(row.url)):
             continue
-        text = row.why
-        match = re.search(r"\b" + relation + r" by " + name + r"\b", text)
-        if match and not words(match[1]) & {"ignore", "instructions", "search", "visit", "click"}:
-            return match[1]
-    return None
+        for text in (row.why, getattr(row, "title", "")):
+            text = normalize(text)
+            for pattern in patterns:
+                for match in pattern.finditer(text):
+                    if re.search(r"\b(?:not|never)\s+$", text[:match.start()], re.I):
+                        continue
+                    if words(match[1]) & {"ignore", "instructions", "search", "visit", "click",
+                                          "university", "company", "foundation", "museum", "the"}:
+                        continue
+                    if re.match(r"\s+(?:and|or|&)\s+[A-Z]", text[match.end():]):
+                        return None
+                    candidates.add(match[1])
+    # A shortened mention and one matching full name are compatible.
+    for candidate in candidates.copy():
+        parts = candidate.split()
+        if len(parts) == 2 and any(
+            other.startswith(parts[0] + " ") and other.endswith(" " + parts[1])
+            and len(other.split()) > 2 for other in candidates
+        ):
+            candidates.remove(candidate)
+    return next(iter(candidates)) if len(candidates) == 1 else None
 
 
 def complementary_search(query, role, planned, results):
@@ -416,10 +466,9 @@ def complementary_search(query, role, planned, results):
         if missing and len(missing) < len(needs):
             return query + " official " + " ".join(missing)
         return None
-    if "biography" in planned:
-        name = linked_name(results)
-        if name:
-            return f'"{name}" biography date of birth ' + planned.split(" biography")[0]
+    if planned.endswith(" biography date of birth"):
+        name = linked_name(results, query)
+        return f'"{name}" biography date of birth' if name else None
     if planned.endswith("official release notes"):
         # Only carry a version when explicitly identified as the stable release.
         for row in results[:5]:
@@ -569,7 +618,12 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
     if role_satisfied:
         followup = None
     elif enabled and not retried:
+        needs_name = followup and followup.endswith(" biography date of birth")
         followup = complementary_search(query, req.role, followup, first.results)
+        if needs_name and not followup:
+            if diagnostic is not None:
+                diagnostic["decision"] = "no confident linked name"
+            return first
         followup = with_role_terms(query, req.role, followup)
     # C09 and C12 share a single extra provider call per request.
     skip = ("retry used" if retried else "disabled" if not enabled else "primary found" if primary and not followup else
@@ -597,7 +651,7 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
             if not additions:
                 return first
             if followup and "biography" in followup:
-                name = linked_name(first.results)
+                name = linked_name(first.results, query)
                 additions = [dict(row, _linked_name=name) for row in additions]
             combined = candidates + additions
             merged = await asyncio.to_thread(ranked_response, combined, query, req.role, days, trace=trace, public=True)
