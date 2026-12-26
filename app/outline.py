@@ -227,6 +227,9 @@ class Snapshot:
         return self.pieces[slice_id]
 
     def rank(self, words, as_of=None):
+        return [piece for piece, _, _ in self._scored(words, as_of)]
+
+    def _scored(self, words, as_of):
         """Weight matches by rarity across all slices before applying the reply cap."""
         terms = set(words)
         pairs = set(zip(words, words[1:]))
@@ -276,45 +279,96 @@ class Snapshot:
                     value *= 1 + 0.5 / (1 + (as_of - piece.effective).days / 365)
             return value
 
-        return [
-            piece
-            for piece, _, _ in sorted(
-                matches,
-                key=relevance,
-                reverse=True,
-            )
+        scored = [
+            (piece, relevance((piece, head, body)), head[0] | body[0])
+            for piece, head, body in matches
         ]
+        return sorted(scored, key=lambda match: match[1], reverse=True)
 
     def preview(self, query):
         words = re.findall(r"\w+", query.casefold())[:128]
-        ranked = self.pieces.values()
-        if words:
-            ranked = self.rank(words, full_date(query))
-        items = []
         terms = set(words)
-        for piece in ranked:
-            info = piece.info
-            if terms and piece.row_labels and len(items) < 200:
-
-                def label_score(label):
-                    hits = terms.intersection(re.findall(r"\w+", label.casefold()))
-                    return sum(1 + len(word) for word in hits)
-
-                best = max(piece.row_labels, key=label_score)
-                if label_score(best) and best.casefold() not in info.title.casefold():
-                    info = info.model_copy(update={"title": info.title + " | " + best})
-            items.append(info)
-        warnings = self.warnings.copy()
-        reply = InspectResponse(outline=items[:200], warnings=warnings)
-        if len(items) > 200 or len(reply.model_dump_json().encode()) > 65536:
+        if words:
+            selected = select_outline(self._scored(words, full_date(query)))
+        else:
+            selected = list(self.pieces.values())[:15]
+        items = [outline_entry(piece, terms) for piece in selected]
+        reply = InspectResponse(outline=items, warnings=self.warnings.copy())
+        if len(items) < len(self.pieces):
             reply.warnings.append(
                 Warning(
-                    code="partial", detail="Outline shortened to fit response limits."
+                    code="partial",
+                    detail="Showing selected slices. Refine the query for more.",
                 )
             )
-            while len(reply.model_dump_json().encode()) > 65536:
-                reply.outline.pop()
         return reply
+
+
+def select_outline(scored):
+    """Limit the response only. All snapshot IDs remain available to /open."""
+    if len(scored) <= 6:
+        return [p for p, _, _ in scored]
+    best = scored[0][1]
+    # Ties and weak matches need more alternatives than a single clear hit.
+    if not best or scored[5][1] >= 0.8 * best:
+        limit = 15
+    elif scored[1][1] >= 0.65 * best:
+        limit = 10
+    else:
+        limit = 6
+    # Keep the first three in order. Reserve space for complementary terms
+    # (e.g. a second year or entity) before filling with further near-matches.
+    chosen = {0, 1, 2}
+    covered = set().union(*(hits for _, _, hits in scored[:3]))
+    for i, (_, score, hits) in enumerate(scored[3:], 3):
+        if len(chosen) >= limit or score <= 0:
+            break
+        if hits - covered:
+            chosen.add(i)
+            covered.update(hits)
+    for i in range(min(limit, len(scored))):
+        if len(chosen) >= limit:
+            break
+        chosen.add(i)
+    return [scored[i][0] for i in sorted(chosen)]
+
+
+def outline_entry(piece, terms):
+    """Compact a response copy without changing cached titles or evidence."""
+    title = piece.info.title
+    label = ""
+    if terms and piece.row_labels:
+
+        def score(row):
+            hits = terms.intersection(re.findall(r"\w+", row.casefold()))
+            return sum(1 + len(word) for word in hits)
+
+        scores = [score(row) for row in piece.row_labels]
+        highest = max(scores)
+        if highest and (len(scores) == 1 or min(scores) < highest):
+            best = piece.row_labels[scores.index(highest)]
+            label = best
+            # A matched label is more useful than the generic range endpoints.
+            title = re.sub(r"(\[Part \d+/\d+\]) .*$", r"\1", title)
+            if label.casefold() in title.casefold():
+                label = ""
+    suffix = " | " + label if label else ""
+    room = 120 - len(suffix)
+    if len(title) > room:
+        # Keep the leaf heading, date/status notices and split-piece number.
+        prefix = min(32, room // 3)
+        tail = title[-(room - prefix - 5) :].lstrip()
+        # If the match is inside a long breadcrumb, preserve its words.
+        head = title[:prefix]
+        remaining = terms.difference(re.findall(r"\w+", (head + " " + tail).casefold()))
+        match = next(
+            (m for m in re.finditer(r"\w+", title) if m[0].casefold() in remaining),
+            None,
+        )
+        if match:
+            head = title[match.start() : match.start() + prefix]
+        title = head.rstrip() + " ... " + tail
+    return piece.info.model_copy(update={"title": title + suffix})
 
 
 def full_date(text):
