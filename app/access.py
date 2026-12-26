@@ -113,6 +113,14 @@ def update_validator(key, page, headers):
             _validators.popitem(last=False)
 
 
+class RetryLater(Failure):
+    """Only a short, explicit server delay can fit inside the route budget."""
+
+    def __init__(self, delay):
+        super().__init__("internal")
+        self.delay = delay
+
+
 class Access:
     def __init__(self, raw: str, account: Account | None):
         self.start = parse(raw)
@@ -188,6 +196,10 @@ class Access:
                         raise Failure("not_found")
                     if status in (401, 403):
                         return Page(str(url), b"", "", status)
+                    if status in (429, 503) and not form:
+                        delay = response.headers.get("retry-after", "").strip()
+                        if delay in {"0", "1", "2"}:
+                            raise RetryLater(int(delay))
                     if not response.is_success:
                         raise Failure("internal")
                     if (

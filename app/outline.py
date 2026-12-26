@@ -2,6 +2,7 @@ from copy import deepcopy
 from itertools import groupby
 from urllib.parse import unquote
 import asyncio
+import socket
 import hashlib
 import hmac
 import json
@@ -18,10 +19,11 @@ from datetime import date
 from html import unescape
 from dataclasses import dataclass
 
+import httpx
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from .diagnostics import extracted
-from .access import Access
+from .access import Access, RetryLater
 from .publication import publication_date
 from .render import render
 from .schemas import Failure, InspectResponse, Slice, Warning
@@ -322,7 +324,7 @@ class Snapshot:
         if words:
             scored = self._scored(words, full_date(query))
             selected = select_outline(scored)
-            if len(scored) > 6 and (
+            if scored and (
                 terms & {"and", "both", "versus", "compare", "each", "respectively"}
                 or "," in query
                 or len(re.findall(r"\b(?:19|20)\d{2}\b", query)) > 1
@@ -365,36 +367,53 @@ def row_terms(text):
     }
 
 
+def metric_terms(text):
+    return {"inventory" if w == "inventories" else w for w in row_terms(text)}
+
+
 def cover_rows(scored, selected, terms):
-    """Keep complementary row labels even when repeated headings dominate ranking."""
-    wanted = row_terms(" ".join(terms))
+    """Prefer direct row matches and cover each requested metric/year pair."""
+    wanted = metric_terms(" ".join(terms))
     years = {word for word in wanted if re.fullmatch(r"(?:19|20)\d{2}", word)}
     wanted -= years
-    covered = set()
-    priority = []
+    candidates = []
     for piece, score, _ in scored:
-        if (
-            score <= 0
-            or not piece.row_labels
-            or (years and piece.years and years.isdisjoint(piece.years))
+        if not piece.row_labels or (
+            years and piece.years and years.isdisjoint(piece.years)
         ):
             continue
         hits = set()
         for label in piece.row_labels:
-            hits.update(wanted & row_terms(label))
-        if hits - covered:
-            priority.append(piece)
-            covered.update(hits)
-        if len(priority) >= 8 or covered == wanted:
+            hits.update(wanted & metric_terms(label))
+        if not hits or (not score and "inventory" not in hits):
+            continue
+        periods = years & piece.years or {None}
+        coverage = {(word, year) for word in hits for year in periods}
+        candidates.append((piece, score, coverage))
+    covered = set()
+    priority = []
+
+    def gain(item):
+        # A yearless table is a fallback when dated evidence exists.
+        piece, score, coverage = item
+        unseen = coverage - covered
+        return (bool(unseen), bool(years and piece.years), len(unseen), score)
+
+    while candidates and len(priority) < 8:
+        best = max(candidates, key=gain)
+        piece, _, coverage = best
+        if not coverage - covered:
             break
-    if len(priority) < 2 and all(
-        p.info.slice_id in {q.info.slice_id for q in selected} for p in priority
-    ):
+        priority.append(piece)
+        covered.update(coverage)
+        covered.update((word, None) for word, _ in coverage)
+    if not priority or (len(priority) == 1 and priority[0] is selected[0]):
         return selected
-    # Give each different requested metric a place near the top, without
-    # changing the best result or the IDs that /open resolves.
+    # Preserve prose-first ranking outside financial statements.
+    financial = wanted & {"inventory", "assets", "liabilities", "investments", "cash"}
+    first = [] if financial else [selected[0]]
     unique = {}
-    for piece in [selected[0], *priority, *selected]:
+    for piece in [*first, *priority, *selected]:
         unique.setdefault(piece.info.slice_id, piece)
     return list(unique.values())[:20]
 
@@ -445,20 +464,22 @@ def outline_entry(piece, terms):
     if piece.summary and "total" not in title.casefold():
         title += " [Summary]"
     if terms and piece.row_labels:
-
-        def score(row):
-            hits = terms.intersection(re.findall(r"\w+", row.casefold()))
-            return sum(1 + len(word) for word in hits)
-
-        scores = [score(row) for row in piece.row_labels]
-        highest = max(scores)
-        if highest and (len(scores) == 1 or min(scores) < highest):
-            best = piece.row_labels[scores.index(highest)]
-            label = best
-            # A matched label is more useful than the generic range endpoints.
+        wanted = metric_terms(" ".join(terms))
+        matches = [(row, wanted & metric_terms(row)) for row in piece.row_labels]
+        matches.sort(key=lambda pair: sum(1 + len(w) for w in pair[1]), reverse=True)
+        if matches[0][1] and (len(matches) == 1 or matches[0][1] != matches[-1][1]):
             title = re.sub(r"(\[Part \d+/\d+\]) .*$", r"\1", title)
-            if label.casefold() in title.casefold():
-                label = ""
+            labels, seen = [], set()
+            for row, hits in matches:
+                if hits - seen and row.casefold() not in title.casefold():
+                    labels.append(row)
+                seen.update(hits)
+                if len(labels) == 2:
+                    break
+            label = " / ".join(labels)
+        years = sorted(piece.years & terms, reverse=True)
+        if years and not all(year in title for year in years):
+            label = (label + " " + "/".join(years[:2])).strip()
     suffix = " | " + label if label else ""
     room = 120 - len(suffix)
     if len(title) > room:
@@ -696,6 +717,7 @@ def table_parts(table):
     base.append(Tag(name="tbody"))
     overhead = len(visible(base))
     part = deepcopy(base)
+    tbody = part.tbody
     size = overhead
     for row in (
         piece
@@ -703,11 +725,12 @@ def table_parts(table):
         for piece in row_parts(original, LIMIT - overhead - 1)
     ):
         cost = len(visible(row)) + 1
-        if size + cost > LIMIT and part.tbody.contents:
+        if size + cost > LIMIT and tbody.contents:
             yield attach(part)
             part = deepcopy(base)
+            tbody = part.tbody
             size = overhead
-        part.tbody.append(deepcopy(row))
+        tbody.append(row)
         size += cost
     yield attach(part)
 
@@ -932,6 +955,30 @@ def build(html, req, final_url, *, document=False, after_render=False):
         and (script.get("src") or script.get_text(strip=True))
         for script in scripts
     )
+    # Index uncommon attributes once instead of scanning every cell for
+    # each selector in large filings. Inspect gates before hiding content.
+    gates, hidden, styled, passwords, panels = [], [], [], [], []
+    gate_keys = {"data-login-required", "data-auth-required", "data-requires-login"}
+    for tag in root.find_all(True):
+        attrs = tag.attrs
+        if tag.name in {"head", "script", "style", "template", "noscript"}:
+            hidden.append(tag)
+        if not attrs:
+            continue
+        if any(attrs[k].casefold() == "true" for k in gate_keys.intersection(attrs)):
+            gates.append(tag)
+        if "hidden" in attrs or attrs.get("aria-hidden", "").casefold() == "true":
+            hidden.append(tag)
+        if "style" in attrs:
+            styled.append(tag)
+        if "data-reply-count" in attrs:
+            panels.append(tag)
+        if tag.name == "input":
+            kind = attrs.get("type", "").casefold()
+            if kind == "hidden":
+                hidden.append(tag)
+            elif kind == "password":
+                passwords.append(tag)
     # Ignore controls for optional actions such as posting or bookmarking.
     gated_container = any(
         tag.name in {"main", "section", "article", "ol", "ul", "div", "aside", "body"}
@@ -943,16 +990,12 @@ def build(html, req, final_url, *, document=False, after_render=False):
             clean(visible(tag)),
             re.I,
         )
-        for tag in root.select(
-            '[data-login-required="true" i],[data-auth-required="true" i],[data-requires-login="true" i]'
-        )
+        for tag in gates
     )
-    for tag in root.select(
-        "head,script,style,template,noscript,[hidden],[aria-hidden=true i],input[type=hidden i]"
-    ):
+    for tag in hidden:
         if tag.parent:
             tag.decompose()
-    for tag in root.select("[style]"):
+    for tag in styled:
         if tag.parent and re.search(
             r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|content-visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)",
             str(tag.get("style", "")),
@@ -962,28 +1005,39 @@ def build(html, req, final_url, *, document=False, after_render=False):
     preserve_labeled_times(root)
     strip_chrome(root)
     main = root.select_one("main,[role=main]") or root.find("article") or root
-    password = main.select_one('input[type="password" i]') is not None
+    password = any(
+        any(parent is main for parent in field.parents) for field in passwords
+    )
     main_text = clean(main.get_text(" ", strip=True))
     gate = LOGIN.search(main_text)
+    discussion = main_text if main is root else clean(root.get_text(" ", strip=True))
     locked_replies = re.search(
-        r"\b(?:sign|log) ?in to (?:view|read|see|access) (?:all |the )?\d+ replies\b",
-        main_text,
+        r"\b(?:replies|comments|answers|responses)\b(?: are| remain)?[ :.,-]*"
+        r"(?:(?:locked|hidden|restricted|private|members?[- ]only)[ .,:;-]*)?"
+        r"(?:please )?(?:sign[ -]?in|log[ -]?in|authenticate|register)"
+        r"(?: or (?:register|sign up))? to (?:read|view|see|unlock|access|reveal)\b"
+        r"|\b(?:sign[ -]?in|log[ -]?in|authenticate)(?: or (?:register|sign up))?"
+        r" to (?:read|view|see|unlock|access|reveal) (?:the |all |remaining |more |hidden |\d+ )*"
+        r"(?:replies|answers|responses|comments|rest of (?:the |this )?discussion)\b"
+        r"|\b(?:replies|answers|responses|comments) (?:are )?(?:hidden|restricted|visible|available)"
+        r" (?:only )?(?:to|for) (?:members|registered users|signed[ -]in users)(?: only)?\b",
+        discussion,
         re.I,
     )
-    for field in root.select('input[type="password" i]'):
+    for field in passwords:
         if field.parent:
             (field.find_parent("form") or field).decompose()
-    focus = clean(main.get_text(" ", strip=True))
+    focus = clean(main.get_text(" ", strip=True)) if password else main_text
     structured = main.find(["table", "figure", "svg", "canvas"])
     locked_replies = locked_replies or re.search(
         r"\b(?:sign|log)[ -]?in (?:is )?(?:required )?to (?:view|see|read|access|unlock) (?:the |all |remaining |full |other |hidden |\d+ )*(?:replies|answers|responses|comments|rest of (?:this|the) (?:thread|article))\b",
-        clean(root.get_text(" ", strip=True)),
+        discussion,
         re.I,
     )
     locked_replies = locked_replies or re.search(
         r"\b(?:replies|answers|comments|responses)\b(?:[.:! -]*|[^.!?]{1,65})\b(?:members? only|hidden until you (?:sign|log)[ -]?in|(?:log[ -]?in|sign[ -]?in|authentication) (?:is )?required(?! (?:to|for) (?:post|add|writ|repl))|only (?:visible|available) to (?:registered|signed[ -]in|logged[ -]in) (?:users|members))\b"
         r"|\b(?:must be|need to be) (?:logged|signed)[ -]?in to (?:read|view|see|access) (?:the |all |\d+ )*(?:replies|comments|answers|responses)\b",
-        clean(root.get_text(" ", strip=True)),
+        discussion,
         re.I,
     )
     locked_replies = (
@@ -992,10 +1046,21 @@ def build(html, req, final_url, *, document=False, after_render=False):
         or re.search(
             r"\b(?:only (?:registered|logged[ -]in|signed[ -]in) (?:members|users) (?:may|can) (?:see|view|read|access)|(?:please )?(?:log[ -]?in|sign[ -]?in|authenticate) (?:or register )?to (?:reveal|show|display|read|view|access)) (?:these |the |all |remaining |\d+ )*(?:posts|replies|comments|answers|responses|discussion)\b"
             r"|\b(?:[1-9]\d* (?:replies|answers|comments|responses))\s*[-:., ]*(?:please )?(?:sign[ -]?in|log[ -]?in) to (?:continue|read more|view them|see them)\b",
-            clean(root.get_text(" ", strip=True)),
+            discussion,
             re.I,
         )
     )
+    if not document and not locked_replies:
+        for panel in panels:
+            if not panel.parent:
+                continue
+            count = panel.get("data-reply-count", "").strip()
+            if re.fullmatch(r"0*[1-9]\d*", count) and (
+                panel.get("data-auth", "").lower() == "required"
+                or panel.get("data-access", "").lower() in {"members", "authenticated"}
+            ):
+                locked_replies = True
+                break
     if not document and locked_replies:
         warnings.append(
             Warning(
@@ -1041,10 +1106,15 @@ def build(html, req, final_url, *, document=False, after_render=False):
     # A heading and login link can be the entire server-rendered page.
     # Evaluate the rendered DOM even if JavaScript removed its own script tags.
     placeholder = re.fullmatch(r"(?:loading[\s.\u2026]*)?", focus, re.I)
-    empty_mount = main.select_one("#app:empty,#root:empty") and not main.find(
-        ["p", "article"]
+    empty_mount = (
+        not structured
+        and main.select_one("#app:empty,#root:empty")
+        and not main.find(["p", "article"])
     )
-    pending = main.select_one('[aria-busy="true"],#app:empty,#root:empty') is not None
+    pending = (
+        not structured
+        and main.select_one('[aria-busy="true"],#app:empty,#root:empty') is not None
+    )
     sparse = not structured and (
         len(focus) < 120 or placeholder or empty_mount or pending
     )
@@ -1062,7 +1132,10 @@ def build(html, req, final_url, *, document=False, after_render=False):
             code.append(NavigableString(source))
     # Keep inline emphasis and links with their paragraph when packing sections.
     for br in root.find_all("br"):
-        br.replace_with(NavigableString("\n"))
+        br.replace_with(NavigableString(" " if br.find_parent("blockquote") else "\n"))
+    for link in root.find_all("a", href=re.compile("^#")):
+        if link.find_parent("td") and re.fullmatch(r"[*†‡]+", visible(link)):
+            link.insert_before(NavigableString(" "))
     for paragraph in root.find_all(["p", "blockquote", "li"]):
         if paragraph.find(["p", "ol", "ul", "pre", "blockquote", "div"]):
             continue
@@ -1072,7 +1145,7 @@ def build(html, req, final_url, *, document=False, after_render=False):
             and not paragraph.select_one(
                 "table,figure,svg,canvas,img,[data-chart],h1,h2,h3,h4,h5,h6"
             )
-            and paragraph.find(True)
+            and (paragraph.find(True) or len(paragraph.contents) > 1)
         ):
             source = paragraph.get_text()
             paragraph.clear()
@@ -1421,10 +1494,36 @@ def parse_revalidated(page, req):
     return snap
 
 
+async def fetch_page(access, url):
+    """Retry one transient GET, never the sign-in POST or a policy denial."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        return await access.get(url)
+    except RetryLater as exc:
+        if loop.time() - started > 9:
+            raise
+        await asyncio.sleep(exc.delay)
+        return await access.get(url)
+    except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError):
+        if loop.time() - started > 9:
+            raise
+    except socket.gaierror as exc:
+        if exc.errno != socket.EAI_AGAIN or loop.time() - started > 9:
+            raise
+    except httpx.ConnectError as exc:
+        if "CERTIFICATE_VERIFY_FAILED" in str(exc) or loop.time() - started > 9:
+            raise
+    await asyncio.sleep(0.15)
+    return await access.get(url)
+
+
 async def load_snapshot(req):
+    loop = asyncio.get_running_loop()
+    render_deadline = loop.time() + 17
     access = Access(req.url, req.account)
     for attempt in range(2):
-        page = await access.get(req.url)
+        page = await fetch_page(access, req.url)
         if page.status in (401, 403):
             if attempt == 0 and await access.login():
                 continue
@@ -1441,7 +1540,7 @@ async def load_snapshot(req):
             )
             try:
                 # Reserve time for a usable fallback inside the route deadline.
-                async with asyncio.timeout(10):
+                async with asyncio.timeout_at(min(loop.time() + 10, render_deadline)):
                     html = await render(page, access)
                 if html:
                     snap = await asyncio.to_thread(
@@ -1487,4 +1586,5 @@ async def load_snapshot(req):
 
 
 async def inspect_page(req):
-    return (await load_snapshot(req)).preview(req.query)
+    snap = await load_snapshot(req)
+    return await asyncio.to_thread(snap.preview, req.query)

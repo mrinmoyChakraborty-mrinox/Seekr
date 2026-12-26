@@ -170,3 +170,85 @@ def test_optional_sign_in_button(inspect_page):
         "answer",
     )
     assert not result["warnings"]
+
+
+@pytest.mark.parametrize(
+    "notice, expected",
+    [
+        ("7 replies hidden. Sign in to reveal them.", True),
+        ("Log in or sign up to unlock the remaining replies.", True),
+        ("Replies are restricted to members.", True),
+        ('<div data-reply-count="7" data-access="members"></div>', True),
+        ("7 replies. Log in to add a reply.", False),
+        ("7 replies. Thread locked for new posts.", False),
+        ('<div data-reply-count="0" data-access="members"></div>', False),
+    ],
+)
+def test_partial_discussion(inspect_page, notice, expected):
+    result, read = inspect_page(
+        "<main><p>Public question.</p>" + notice + "</main>", "question"
+    )
+    assert any(w["code"] == "login_required" for w in result["warnings"]) == expected
+    assert "Public question" in read(result["outline"][0])
+
+
+def test_metric_year_coverage(inspect_page):
+    def table(year, label, value):
+        return (
+            f"<table><caption>Balance sheets (USD millions)</caption>"
+            f"<tr><th>Metric</th><th>{year}</th></tr>"
+            f"<tr><td>{label}</td><td>{value}</td></tr></table>"
+        )
+
+    html = table(2024, "Total current assets", 901) * 18 + table(2021, "Inventory", 40)
+    html += table(2024, "Merchandise inventories", 123)
+    html += table(2023, "Inventory", 100) + table(2023, "Total current assets", 812)
+    result, read = inspect_page(
+        html, "Inventory and total current assets for 2024 and 2023"
+    )
+    evidence = [read(item) for item in result["outline"][:4]]
+    for year, value in [(2024, 123), (2024, 901), (2023, 100), (2023, 812)]:
+        assert any(
+            str(year) in text and str(value) in text and "USD millions" in text
+            for text in evidence
+        )
+
+
+def test_combined_metric_title(inspect_page):
+    result, read = inspect_page(
+        "<table><tr><th>Metric</th><th>2024</th><th>2023</th></tr>"
+        "<tr><td>Inventories</td><td>12</td><td>10</td></tr>"
+        "<tr><td>Total current assets</td><td>99</td><td>75</td></tr></table>",
+        "Inventory and total current assets 2024 and 2023",
+    )
+    item = result["outline"][0]
+    assert "Inventories" in item["title"] and "Total current assets" in item["title"]
+    assert "Inventories | 12 | 10" in read(item)
+
+
+@pytest.mark.parametrize("fault", ["timeout", "429", "403", "long_delay"])
+def test_inspect_fetch_recovery(monkeypatch, fault):
+    import httpx
+    from tests.test_backend import mock_http
+
+    calls = []
+
+    def handler(req):
+        calls.append(req.method)
+        if len(calls) == 1:
+            if fault == "timeout":
+                raise httpx.ReadTimeout("private")
+            if fault == "403":
+                return httpx.Response(403)
+            return httpx.Response(
+                429, headers={"Retry-After": "60" if fault == "long_delay" else "0"}
+            )
+        return httpx.Response(200, content=b"<h1>Recovered</h1>")
+
+    mock_http(monkeypatch, handler)
+    with TestClient(app) as client:
+        result = client.post("/inspect", json=dict(BASE, query="recovered")).json()
+    if fault in {"403", "long_delay"}:
+        assert calls == ["GET"] and "error" in result
+    else:
+        assert calls == ["GET", "GET"] and result["outline"][0]["title"] == "Recovered"
