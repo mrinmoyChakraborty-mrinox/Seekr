@@ -2,13 +2,16 @@
 
 import asyncio
 import json
+import logging
+import math
 import os
 import re
 from collections import Counter
 from email.utils import parsedate_to_datetime
+from ipaddress import ip_address
 from pathlib import Path
 from threading import Lock
-from time import monotonic, time
+from time import monotonic, time, perf_counter
 from urllib.parse import unquote, urljoin
 
 import httpx
@@ -24,6 +27,30 @@ usage = Counter()
 _lock = Lock()
 
 
+logger = logging.getLogger("uvicorn.error.find")
+
+
+def metrics(event, started, **fields):
+    if os.getenv("FIND_DIAGNOSTICS") == "1":
+        # Callers supply only constant categories, counts and timings.
+        logger.info("find %s %s", event, json.dumps(dict(
+            duration_ms=round((perf_counter() - started) * 1000, 2), **fields)))
+
+
+def category(exc):
+    if isinstance(exc, httpx.HTTPStatusError):
+        return {401: "authentication", 403: "forbidden", 429: "rate_limit",
+                402: "payment"}.get(exc.response.status_code,
+                                                   f"http_{exc.response.status_code}")
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return "timeout"
+    if isinstance(exc, httpx.TransportError):
+        return "transport"
+    if isinstance(exc, Failure):
+        return "blocked" if exc.code == "blocked" else "provider_failure"
+    return "invalid_response"
+
+
 def count(**values):
     with _lock:
         usage.update(values)
@@ -34,6 +61,7 @@ def tavily_request(*, timeout=7, **payload):
         ENV_FILE, encoding="utf-8-sig", interpolate=False
     ).get("TAVILY_API_KEY")
     if not key:
+        metrics("configuration", perf_counter(), error="missing_key")
         raise Failure("internal")
     limits = httpx.Timeout(timeout, connect=min(3, timeout), pool=min(1, timeout))
     with httpx.Client(trust_env=False, timeout=limits, follow_redirects=False) as client:
@@ -71,6 +99,7 @@ def public_search(query, depth="basic", client=None, *, deadline=None):
         options["timeout"] = min(remaining, 6)
         count(rewrite_requests=1)
     count(requests=1, **{depth: 1})
+    started = perf_counter()
     try:
         reply = search(
             **options,
@@ -85,8 +114,14 @@ def public_search(query, depth="basic", client=None, *, deadline=None):
             count(reported_credits=credits)
         else:
             count(estimated_credits=2 if depth == "advanced" else 1)
-        return reply["results"]
-    except Exception:
+        rows = reply["results"]
+        if not isinstance(rows, list):
+            raise Failure("internal")
+        metrics("tavily", started, raw=len(rows), depth=depth,
+                credits=credits if isinstance(credits, (int, float)) else None)
+        return rows
+    except Exception as exc:
+        metrics("tavily", started, error=category(exc))
         count(unknown_cost_requests=1)
         raise
 
@@ -105,6 +140,17 @@ def baseline(rows):
 
 
 async def site_search(url, account=None):
+    started = perf_counter()
+    try:
+        rows = await _site_search(url, account)
+    except Exception as exc:
+        metrics("benchmark", started, error=category(exc))
+        raise
+    metrics("benchmark", started, same_origin=len(rows))
+    return rows
+
+
+async def _site_search(url, account):
     target = parse(url)
     if (
         target.scheme != "https"
@@ -132,36 +178,51 @@ async def site_search(url, account=None):
 
 
 def site_rows(body, url):
+    started = perf_counter()
     target = parse(url)
+    body = body.removeprefix(b"\xef\xbb\xbf")
     if body.lstrip().startswith((b"{", b"[")):
         data = json.loads(body)
         rows = data if isinstance(data, list) else data.get("results", [])
     else:
-        soup = BeautifulSoup(bytes(body), "html.parser")
+        soup = BeautifulSoup(bytes(body), "html.parser", from_encoding="utf-8")
         rows = []
         for a in soup.select("a[href]"):
-            if a["href"].startswith("#") or a.find_parent(["nav", "footer", "header"]):
+            if a["href"].startswith("#") or a.find_parent(["nav", "footer"]):
                 continue
-            block = a.find_parent(["article", "li"]) or a
+            if a.find_parent("header") and not a.find_parent(["article", "li", "main"]):
+                continue
+            block = a.find_parent(["article", "li"]) or a.find_parent(
+                class_=re.compile(r"^(?:search[-_])?result(?:[-_]item)?$", re.I)
+            ) or a
+            if block is a:
+                parent = a.find_parent("div")
+                if parent and len(parent.find_all("a", href=True, limit=2)) == 1:
+                    block = parent
             dt = block.find("time")
             rows.append(
                 dict(
                     url=a["href"],
                     title=a.get_text(" ", strip=True),
                     content=block.get_text(" ", strip=True),
-                    date=dt.get("datetime") if dt else None,
+                    date=(dt.get("datetime") or dt.get_text(strip=True)) if dt else None,
                 )
             )
+    if not isinstance(rows, list):
+        raise Failure("internal")
+    metrics("parse", started, raw=len(rows))
     results = []
     for row in rows[:500]:
+        if isinstance(row, dict) and "url" not in row:
+            row = dict(row, url=row.get("href") or row.get("link"))
         if (
             not isinstance(row, dict)
             or not isinstance(row.get("url"), str)
-            or not row["url"]
+            or not row["url"].strip() or row["url"].strip().startswith("#")
         ):
             continue
         try:
-            dest = urljoin(url, row["url"])
+            dest = urljoin(url, row["url"].strip())
             if identity(dest) and origin(target) == origin(parse(dest)):
                 results.append(dict(row, url=dest))
         except (ValueError, Failure):
@@ -183,7 +244,18 @@ def safe_candidates(rows):
             continue
         try:
             score = float(row.get("score") or 0)
-            parse(row["url"])
+            if not math.isfinite(score):
+                continue
+            host = parse(row["url"]).host.rstrip(".")
+            if host == "localhost" or host.endswith(".localhost"):
+                continue
+            try:
+                address = ip_address(host)
+            except ValueError:
+                pass  # DNS destinations are checked by Access at fetch time.
+            else:
+                if not address.is_global or address.is_multicast:
+                    continue
         except (ValueError, TypeError, OverflowError, Failure):
             continue
         safe_rows.append(dict(row, score=score))
@@ -232,14 +304,30 @@ def rewrite(query, role):
     return query + " " + " ".join(additions) if additions else query
 
 
+def ranked_response(candidates, query, role, days, trace=None):
+    started = perf_counter()
+    if trace is None:
+        trace = {}
+    results = rank(candidates, query, role, days, trace=trace)
+    counts = Counter(entry["status"] for entry in trace.values())
+    metrics("rank", started, valid=len(candidates), duplicates=counts["duplicate"],
+            date_filtered=counts["outside date window"], irrelevant=counts["no relevance"],
+            byte_limit=counts["byte limit"], over_limit=counts["not selected"], final=len(results))
+    try:
+        return FindResponse(results=results)
+    except ValueError:
+        metrics("schema", started, error="invalid_result")
+        raise
+
+
 def first_pass(rows, query, role, days, trace=None):
     candidates = safe_candidates(rows)
     if trace is None:
         trace = {}
-    results = rank(candidates, query, role, days, trace=trace)
+    response = ranked_response(candidates, query, role, days, trace)
     qualifying = [(int(entry["status"].split()[1]), candidates[i]["url"], reason)
                   for i, entry in trace.items() if (reason := primary_reason(entry, query))]
-    return candidates, FindResponse(results=results), min(qualifying, default=None)
+    return candidates, response, min(qualifying, default=None)
 
 
 def retry_delay(exc):
@@ -284,6 +372,20 @@ async def initial_search(query, depth, deadline):
 
 
 async def find(req: FindRequest, *, diagnostic=None) -> FindResponse:
+    started = perf_counter()
+    try:
+        response = await _find(req, diagnostic=diagnostic)
+    except asyncio.CancelledError:
+        metrics("request", started, error="cancelled")
+        raise
+    except Exception as exc:
+        metrics("request", started, error=category(exc))
+        raise
+    metrics("request", started, final=len(response.results))
+    return response
+
+
+async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
     deadline = monotonic() + 18
     # Collapse spacing outside exact phrases without normalizing identifiers.
     query = re.sub(r'"[^"]*"|\s+', lambda m: " " if m[0].isspace() else m[0], req.query.strip())
@@ -292,8 +394,7 @@ async def find(req: FindRequest, *, diagnostic=None) -> FindResponse:
     days = req.freshness.max_age_days if req.freshness else None
     if req.source:
         rows = await site_search(req.source.search_url, req.account)
-        results = await asyncio.to_thread(rank, safe_candidates(rows), query, req.role, days)
-        return FindResponse(results=results)
+        return await asyncio.to_thread(ranked_response, safe_candidates(rows), query, req.role, days)
     if req.account is not None:
         raise Failure("blocked")
     depth = "advanced" if days or len(query.split()) >= 9 or '"' in query else "basic"
@@ -317,6 +418,7 @@ async def find(req: FindRequest, *, diagnostic=None) -> FindResponse:
         if diagnostic is not None:
             diagnostic["decision"] = "no change to query"
         return first
+    started_rewrite = perf_counter()
     try:
         # Bound both the second provider call and the merged ranking pass.
         async with asyncio.timeout(deadline - monotonic()):
@@ -328,11 +430,12 @@ async def find(req: FindRequest, *, diagnostic=None) -> FindResponse:
             if not additions:
                 return first
             combined = candidates + additions
-            merged = await asyncio.to_thread(rank, combined, query, req.role, days, trace=trace)
+            merged = await asyncio.to_thread(ranked_response, combined, query, req.role, days, trace=trace)
             if diagnostic is not None:
                 diagnostic["scores"] = [dict(url=row["url"], **trace[i]) for i, row in enumerate(combined)]
-            return FindResponse(results=merged) if merged else first
-    except Exception:
+            return merged if merged.results else first
+    except Exception as exc:
+        metrics("rewrite", started_rewrite, error=category(exc))
         if diagnostic is not None:
             diagnostic["decision"] = "retry failed or timed out"
         # Optional discovery must not discard a successful first response.

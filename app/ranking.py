@@ -512,7 +512,13 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None):
     for _, key, item, mark, index in sorted(ranked, key=lambda x: x[0], reverse=True):
         if len(output) == 10:
             break
-        if key in seen or duplicate(mark, kept) or len(encode(output + [item])) > 65536:
+        if key in seen or duplicate(mark, kept):
+            if trace is not None:
+                trace[index]["status"] = "duplicate"
+            continue
+        if len(encode(output + [item])) > 65536:
+            if trace is not None:
+                trace[index]["status"] = "byte limit"
             continue
         seen.add(key)
         if mark:
