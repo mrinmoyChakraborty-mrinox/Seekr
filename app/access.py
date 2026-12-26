@@ -1,6 +1,8 @@
 """Request-local HTTP access. No automatic redirects, proxy inheritance or shared cookies."""
 
 import asyncio
+from collections import OrderedDict
+from threading import Lock
 import ipaddress
 import os
 import re
@@ -18,7 +20,7 @@ USER_AGENT = "ContextLens/1.0 (local search engine)"
 if _contact and _contact.isascii() and _contact.isprintable():
     USER_AGENT = f"ContextLens/1.0 (local search engine; {_contact})"
 
-MAX_BYTES = 8 * 1024 * 1024
+MAX_BYTES = 24 * 1024 * 1024
 SITE = re.compile(r"[a-z0-9-]+-[a-z0-9-]+\.sites\.hack\.produck\.dev")
 
 
@@ -73,6 +75,8 @@ class Page:
     mime: str
     status: int = 200
 
+    reusable: bool = False
+
     def text(self):
         encoding = httpx.Response(200, headers={"content-type": self.mime}).encoding
         try:
@@ -81,9 +85,37 @@ class Page:
             return self.body.decode("utf-8", "replace")
 
 
+# Retain only bounded anonymous responses and always revalidate before use.
+_validators = OrderedDict()
+_validator_lock = Lock()
+
+
+def update_validator(key, page, headers):
+    etag = headers.get("etag")
+    modified = headers.get("last-modified")
+    with _validator_lock:
+        _validators.pop(key, None)
+        if not page.reusable or not (etag or modified) or headers.get("vary") == "*":
+            return
+        conditional = {}
+        if etag and etag.isascii() and etag.isprintable():
+            conditional["If-None-Match"] = etag
+        if modified and modified.isascii() and modified.isprintable():
+            conditional["If-Modified-Since"] = modified
+        if conditional:
+            _validators[key] = (page, conditional)
+        while (
+            len(_validators) > 16
+            or sum(len(entry[0].body) for entry in _validators.values())
+            > 32 * 1024 * 1024
+        ):
+            _validators.popitem(last=False)
+
+
 class Access:
     def __init__(self, raw: str, account: Account | None):
         self.start = parse(raw)
+        self.anonymous = account is None and not SITE.fullmatch(self.start.host)
         self.cookie = ""
         self.account = None
         if account and SITE.fullmatch(self.start.host) and self.start.scheme == "https":
@@ -94,6 +126,7 @@ class Access:
 
     async def get(self, raw, *, resource=False, form=None):
         url = parse(raw)
+        public = self.anonymous and form is None and not resource
         for _ in range(6):
             same = origin(url) == origin(self.start)
             if not same and (resource or self.account or form is not None):
@@ -107,6 +140,12 @@ class Access:
             }
             if same and self.cookie:
                 headers["Cookie"] = self.cookie
+            public = public and not self.cookie and not SITE.fullmatch(url.host)
+            key = str(url)
+            with _validator_lock:
+                cached = _validators.get(key) if public else None
+            if cached:
+                headers.update(cached[1])
             async with httpx.AsyncClient(timeout=6, trust_env=False) as client:
                 async with client.stream(
                     "POST" if form else "GET",
@@ -116,6 +155,22 @@ class Access:
                     extensions={"sni_hostname": url.raw_host.decode()},
                 ) as response:
                     status = response.status_code
+                    private = (
+                        "set-cookie" in response.headers
+                        or response.headers.get("vary") == "*"
+                        or re.search(
+                            r"no-store|private",
+                            response.headers.get("cache-control", ""),
+                            re.I,
+                        )
+                    )
+                    if public and private:
+                        with _validator_lock:
+                            _validators.pop(key, None)
+                    if status == 304 and cached:
+                        if private:
+                            return Page(key, cached[0].body, cached[0].mime)
+                        return cached[0]
                     if form and response.cookies:
                         self.cookie = "; ".join(
                             f"{c.name}={c.value}" for c in response.cookies.jar
@@ -138,17 +193,22 @@ class Access:
                         != "identity"
                     ):
                         raise Failure("unsupported")
+                    reusable = bool(public and status == 200 and not private)
                     data = bytearray()
                     async for chunk in response.aiter_bytes():
                         if len(data) + len(chunk) > MAX_BYTES:
                             raise Failure("unsupported")
                         data.extend(chunk)
-                    return Page(
+                    page = Page(
                         str(url),
                         bytes(data),
                         response.headers.get("content-type", "text/html"),
                         status,
+                        reusable,
                     )
+                    if public:
+                        update_validator(key, page, response.headers)
+                    return page
         raise Failure("blocked")
 
     async def login(self):
