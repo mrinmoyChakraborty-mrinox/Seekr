@@ -32,11 +32,53 @@ DEFAULTS = dict(
     stuffing=-0.28,
     language_mismatch=-0.30,
 )
-ROLES = {
-    "finance": "pricing cost fees billing budget",
-    "engineering": "api sdk implementation runtime latency",
-    "security": "audit authentication encryption compliance risks",
-}
+# Role descriptions activate evidence vocabularies, never provider queries.
+ROLE_PROFILES = (
+    ("finance financial accounting accountant controller procurement cfo finops",
+     "price prices pricing cost costs fees billing billed invoices invoice budget "
+     "spending charges discounts allowance overages rates subscriptions expenditure"),
+    ("engineer engineers engineering developer developers programmer devops sre",
+     "cpu memory ram runtime latency throughput sdk api implementation concurrency "
+     "execution quota quotas requests bandwidth cores storage deployment"),
+    ("security cybersecurity infosec auditor ciso appsec",
+     "security isolation vulnerabilities vulnerability sandbox sandboxing threats "
+     "audit authentication encryption compliance risks risk permissions exploits "
+     "access controls mitigation attacks cve malware authorization"),
+    ("business owner founder entrepreneur executive ceo",
+     "scalability scaling costs features growth support sla availability reliability "
+     "integration integrations enterprise revenue roi"),
+)
+ROLE_TERMS = tuple((set(names.split()), set(evidence.split()))
+                   for names, evidence in ROLE_PROFILES)
+
+
+def role_terms(role, query_terms):
+    description = words(normalize(role or ""))
+    direct, related = set(), set()
+    for names, evidence in ROLE_TERMS:
+        matches = description & evidence
+        if matches or names & description:
+            direct.update(matches)
+            related.update(evidence)
+    # A repeated query term alone cannot establish audience-specific relevance.
+    return direct - query_terms, related - query_terms
+
+
+def role_strength(profile, fields, tokens, signals):
+    direct, related = profile
+    hits = related & tokens
+    if not hits or not signals["coverage"]:
+        return 0
+    if any(signals[k] for k in ("stale", "legacy", "preview", "prerelease",
+                                "wrong_document", "wrong_period", "mismatch",
+                                "copied", "stuffing", "language_mismatch")):
+        return 0
+    # Distinct evidence beats repetitions. Give explicit needs and headings priority.
+    strength = (0.30 * min(len(hits), 3)
+                + 0.25 * bool(hits & words(fields[0]))
+                + 0.25 * bool(hits & direct))
+    primary = signals["authority"] or signals["primary"] or signals["documentation"]
+    return min(1.0 if primary else 0.35, strength)
 
 
 def weights():
@@ -384,12 +426,7 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
     release_query = public and "release" in terms and bool(terms & {"notes", "stable", "latest"})
     query_script = dominant_script(q)
     phrases = re.findall(r'"([^"]+)"', q) or [q]
-    audience = words(role or "")
-    for name, hints in ROLES.items():
-        if name in audience:
-            audience.update(words(hints))
-    # A query word alone is not independent evidence of role relevance.
-    audience.difference_update(terms)
+    audience = role_terms(role, terms)
     # Scale against the maximum positive contribution, preserving score order.
     ceiling = max(1.0, sum(max(0, value) for value in w.values()))
     target = query_date(q)
@@ -532,7 +569,7 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
                 )
                 for p in phrases
             ),
-            role=bool(audience & tokens),
+            role=0,
             primary=measurement and bool(tokens & terms),
             independent_evidence=independent
             and measurement
@@ -561,6 +598,8 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
                 signals["document"] = True
             if weak:
                 signals["preview" if release_query else "copied"] = True
+        if role and not listing(key):
+            signals["role"] = role_strength(audience, fields, tokens, signals)
         score = sum(w[k] * v for k, v in signals.items())
         if trace is not None:
             trace[index] = dict(status="no relevance", base=score,
