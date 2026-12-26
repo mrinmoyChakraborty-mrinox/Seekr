@@ -21,7 +21,7 @@ from dotenv import dotenv_values
 from .access import SITE, Access, origin, parse
 from .ranking import (ANNUAL, DOCS, FINANCIAL, ROLE_TERMS, evidence_needs,
                       history_intent, identity, legal_request, listing, normalize,
-                      rank, role_terms, words)
+                      rank, role_terms, software_release, words)
 from .schemas import Failure, FindRequest, FindResponse
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -296,7 +296,7 @@ def primary_reason(entry, query):
 def search_depth(query, days):
     """Classify the original question before a focused search drops context."""
     q = query.casefold()
-    if days or FINANCIAL.search(q) or evidence_needs(q) or legal_request(query):
+    if days or FINANCIAL.search(q) or evidence_needs(q) or legal_request(query) or software_release(query):
         return "advanced"
     if re.search(
         r"\b(?:judge?ments?|court opinions?|majority opinions?|court rulings?|"
@@ -334,6 +334,11 @@ def focused_searches(query):
     if ANNUAL.search(query.casefold()):
         return query, None
     notes = bool(re.search(r"\brelease notes?\b|\bchangelog\b", query, re.I))
+    if software_release(query) and not notes:
+        # Keep branch constraints, quoted names and historical cutoffs verbatim.
+        focus = re.sub(r"(?i)^(?:what|which|when)\s+(?:were|was|are|is)\s+", "", query.rstrip("?"))
+        return (focus + " official release history",
+                focus + " official stable release announcements")
     history = bool(terms & {"born", "birth"}) and (
         history_intent(terms) or any(re.search(pattern, query, re.I) for pattern in PERSON_LINKS)
     )
@@ -620,7 +625,7 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
         diagnostic["scores"] = [dict(url=row["url"], **trace[i]) for i, row in enumerate(candidates)]
         diagnostic["primary"] = primary
         diagnostic["first"] = [r.get("url") for r in rows if isinstance(r, dict)]
-    if primary and followup:
+    if primary and followup and not followup.endswith("official stable release announcements"):
         # A direct answer to both parts makes another call unnecessary.
         evidence = " ".join(r.title + " " + r.why for r in first.results).casefold()
         if "biography" in followup:

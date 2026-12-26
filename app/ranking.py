@@ -6,6 +6,7 @@ import re
 import unicodedata
 from datetime import date, datetime
 from email.utils import parsedate_to_datetime
+from itertools import groupby
 from urllib.parse import urlsplit, parse_qsl, unquote
 
 DEFAULTS = dict(
@@ -285,6 +286,73 @@ GENERIC = DOCS | set(
 
 def versions(text):
     return {a or b for a, b in VERSION.findall(text)}
+
+
+RELEASE_NUMBER = re.compile(r"(?<![\w.])v?(\d{1,4})\.(\d{1,4})(?:\.(\d{1,5}))?(?!\.\d|\d)")
+RELEASE_PRE = re.compile(
+    r"\b(?:preview|alpha|beta|nightly|canary|rc|pre[- ]?release|release candidate)s?\d*\b"
+    r"|\d[._-]?(?:preview|alpha|beta|rc|dev|pre|a|b)\d*\b")
+
+
+def software_release(query):
+    q = normalize(query).casefold()
+    if ANNUAL.search(q) or FINANCIAL.search(q) or re.search(
+        r"\b(?:press release|film|movie|album|television|tv series)\b", q
+    ):
+        return False
+    return bool(re.search(
+        r"\b(?:lts|long[- ]term support|changelog|release notes?|stable releases?|"
+        r"software releases?|release candidates?|release history|release announcements?|"
+        r"(?:initial|first|latest|newest) (?:stable )?(?:releases?|feature series)|"
+        r"(?:newest|latest) (?:[\w.-]+ ){0,4}(?:release|version) series)\b", q)
+        or (re.search(r"\b(?:releases?|released|versions?|series)\b", q)
+            and re.search(r"\b(?:stable|patch|major|as of|feature series|v?\d+\.x)\b", q))
+        or (release_numbers(q) and re.search(r"\b(?:released?|releases|newest series)\b", q)))
+
+
+def release_numbers(text):
+    return {tuple(int(n) for n in match.groups() if n is not None)
+            for match in RELEASE_NUMBER.finditer(text)}
+
+
+def release_order(ordered, records, query):
+    """Cover distinct versions without displacing the score leader."""
+    if len(ordered) < 2:
+        return ordered
+    explicit = release_numbers(query)
+    two = len(explicit) > 1 or bool(re.search(r"\b(?:two|2(?!\.)|both)\b", RELEASE_NUMBER.sub("", query)))
+    latest = bool(words(query) & {"newest", "latest", "current", "recent"})
+    series = ("series" in query or "initial" in query or "first stable" in query
+              or (bool(explicit) and all(len(r) == 2 for r in explicit)))
+
+    def priority(row):
+        quality, numbers = records.get(row[4], (0, set()))
+        return quality, max(numbers, default=()) if latest else ()
+
+    def version_keys(row):
+        quality, numbers = records.get(row[4], (0, set()))
+        return {v[:2] if series else v for v in numbers} if quality else set()
+
+    # evidence_order already preserves the best score. A release index may
+    # have no version in its title and must not lose its place for that.
+    leader = ordered[0]
+    rest = sorted(ordered[1:], key=priority, reverse=True)
+    if not two:
+        return [leader, *rest]
+    covered = version_keys(leader)
+    selected = [leader]
+    for _, group in groupby(rest, key=lambda row: priority(row)[0]):
+        # Promote complementary pages only within their source tier.
+        deferred = []
+        for row in group:
+            keys = version_keys(row)
+            if len(covered) < 2 and keys - covered:
+                selected.append(row)
+                covered.update(keys)
+            else:
+                deferred.append(row)
+        selected.extend(deferred)
+    return selected
 
 
 PRE = re.compile(
@@ -625,10 +693,23 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
     q = normalize(query).casefold()
     terms = words(q)
     legal = legal_request(query)
+    software = not legal and software_release(q)
+    release_records = {}
+    if software:
+        wanted = release_numbers(q)
+        branch_query = re.search(r"\bv?(\d{1,4})\.x\b", q)
+        initial = bool(re.search(r"\b(?:initial|first)\b", q))
+        lts = bool(re.search(r"\b(?:lts|long[- ]term support)\b", q))
+        product = terms - GENERIC - ROLE_STOPWORDS - set(
+            "which when what how two first initial newest latest series version versions stable "
+            "release releases released announcement announcements history dates date as feature "
+            "major minor patch software notes lts long term support previous most recent "
+            "list announced available published issued both many years days".split())
+        product = {t for t in product if len(t) > 1 and t.isalpha() and t not in MONTHS}
     opinion_priority = {}
     needs = evidence_needs(q) if public and not legal else {}
     coverage = {}
-    history = public and history_intent(terms) and not ANNUAL.search(q)
+    history = public and not software and history_intent(terms) and not ANNUAL.search(q)
     release_query = public and "release" in terms and bool(terms & {"notes", "stable", "latest"})
     query_script = dominant_script(q)
     phrases = re.findall(r'"([^"]+)"', q) or [q]
@@ -649,7 +730,7 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
     # Mirrors participate in the same release comparison.
     newest = ()
     newest_local = ()
-    compare_docs = doc_query and not requested and not year and not target
+    compare_docs = doc_query and not software and not requested and not year and not target
     if compare_docs:
         rows = list(rows)
         for row in rows:
@@ -812,6 +893,54 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
                 signals["document"] = True
             if weak:
                 signals["preview" if release_query else "copied"] = True
+        if software and not listing(key):
+            labels = fields[0] + " " + unquote(path).casefold()
+            numbers = release_numbers(fields[0]) or release_numbers(path)
+            # A dated announcement can lack publication metadata. Do not
+            # infer its publication date from the retrieval time.
+            announced = re.search(
+                rf"\b(?:released|announced|available)(?: on)?[: ]+({DATE_TEXT})\b", text)
+            if len(numbers) == 1 and announced and (calendar_day(announced[1]) or cutoff) > cutoff:
+                continue
+            history_page = bool(re.search(
+                r"\b(?:release history|version history|all releases|previous releases|"
+                r"releases|changelog|release archive|past releases)\b", labels))
+            if not numbers and not history_page:
+                numbers = release_numbers(fields[1][:140])
+            prerelease = bool(RELEASE_PRE.search(labels) or
+                              (not history_page and RELEASE_PRE.search(fields[1][:100])
+                               and not release_numbers(fields[0])))
+            eligible = {v for v in numbers
+                        if (not branch_query or v[0] == int(branch_query[1]))
+                        and (not wanted or any(v[:len(r)] == r for r in wanted))}
+            if numbers:
+                signals["mismatch"] = not eligible
+                signals["version"] = bool(eligible and (wanted or branch_query))
+            if initial:
+                signals["wrong_document"] = bool(eligible and all(len(v) == 3 and v[2] for v in eligible))
+                eligible = {v for v in eligible if len(v) == 3 and v[2] == 0}
+            signals["prerelease"] = prerelease
+            publisher = bool(product & words(site.replace("-", " ")))
+            relevant = publisher or not product or bool(product & tokens)
+            announcement = bool(re.search(
+                r"\b(?:released|release[ -]?(?:notes?|announcement)?|announcing|"
+                r"announcements?|now available|generally available)\b", labels))
+            document = history_page or announcement
+            supported = not lts or bool(re.search(r"\b(?:lts|long[- ]term support)\b", text))
+            if relevant and supported and (document or eligible) and not any(
+                signals[k] for k in ("preview", "prerelease", "wrong_document", "mismatch",
+                                     "wrong_period", "copied", "stuffing", "language_mismatch")
+            ):
+                signals["document"] = document
+                signals["authority"] = publisher and document
+                # Give first-party release records credit at scoring time,
+                # even when a release index lists versions only in its body.
+                if publisher and document and (history_page or eligible):
+                    signals["documentation"] = True
+                quality = 3 if publisher and document else 2 if publisher else 1
+                if initial and not eligible and not history_page:
+                    quality = 0
+                release_records[index] = (quality, eligible)
         opinion = opinion_evidence(legal, fields, host, path, terms) if legal and not listing(key) else None
         if opinion == "commentary":
             signals.update(authority=False, primary=0, independent_evidence=0, document=False,
@@ -990,6 +1119,8 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
     output = []
     kept = []
     ordered = evidence_order(ranked, coverage)
+    if release_records:
+        ordered = release_order(ordered, release_records, q)
     if opinion_priority:
         # Stable ordering preserves the relevance score within each evidence tier.
         ordered.sort(key=lambda row: -opinion_priority.get(row[4], 0))
