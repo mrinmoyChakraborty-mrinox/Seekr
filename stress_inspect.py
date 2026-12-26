@@ -22,7 +22,7 @@ CASES = [
     ("Login page", "https://quotes.toscrape.com/login", "quotes", "login_required"),
     ("Missing page", "https://httpbin.org/status/404", "x", "not_found"),
     ("PDF", "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf",
-     "dummy", "unsupported for now"),
+     "dummy", "readable PDF page"),
     ("Private address", "http://127.0.0.1:8787/docs", "x", "blocked"),
 ]
 
