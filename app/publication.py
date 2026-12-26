@@ -5,7 +5,7 @@ import re
 from datetime import date, datetime
 from urllib.parse import urldefrag, urljoin
 
-from bs4 import NavigableString
+from bs4 import Comment, NavigableString, Tag
 
 PUBLICATION_META = {"article:published_time", "og:published_time", "datepublished"}
 PUBLICATION_LABEL = r"(?:first\s+published|originally\s+published|published(?:\s+on)?|publication\s+date|date\s+published)"
@@ -76,29 +76,62 @@ def structured_dates(soup, page_url):
                 yield entry.get("datePublished")
 
 
+HIDDEN_STYLE = re.compile(
+    r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))"
+    r"\s*(?:!important\s*)?(?:;|$)",
+    re.I,
+)
+
+
+def hidden_body_node(node):
+    for tag in (node, *node.parents):
+        if isinstance(tag, Tag) and (
+            tag.name in {"script", "style", "template", "noscript"}
+            or tag.has_attr("hidden")
+            or tag.get("aria-hidden", "").lower() == "true"
+            or HIDDEN_STYLE.search(tag.get("style", ""))
+        ):
+            return True
+    return isinstance(node, Comment)
+
+
+def visible_body_text(tag):
+    return " ".join(
+        value.strip()
+        for value in tag.find_all(string=True)
+        if value.strip() and not hidden_body_node(value)
+    )
+
+
 def publication_date(soup, page_url):
     candidates = list(structured_dates(soup, page_url))
     for meta in soup.find_all("meta"):
+        if meta.find_parent("head") is None and hidden_body_node(meta):
+            continue
         keys = (meta.get("property"), meta.get("name"), meta.get("itemprop"))
         if any(isinstance(key, str) and key.lower() in PUBLICATION_META for key in keys):
             candidates.append(meta.get("content"))
 
     root = soup.select_one("main,[role=main]") or soup.body or soup
     for time in root.find_all("time"):
+        if hidden_body_node(time):
+            continue
         previous = time.previous_sibling
         while isinstance(previous, NavigableString) and not previous.strip():
             previous = previous.previous_sibling
+        if previous is not None and hidden_body_node(previous):
+            previous = None
         label = str(previous) if isinstance(previous, NavigableString) else (
-            previous.get_text(" ", strip=True) if previous else ""
+            visible_body_text(previous) if previous else ""
         )
         itemprop = time.get("itemprop", "")
         if "datePublished" in itemprop.split() or LABEL.fullmatch(label.strip()):
-            candidates.append(time.get("datetime", time.get_text(" ", strip=True)))
+            candidates.append(time.get("datetime", visible_body_text(time)))
 
     for element in root.find_all(["p", "div", "li", "dd", "span"]):
         if element.find(["time", "p", "div", "li", "dd"]):
             continue
-        match = LABELLED_DATE.fullmatch(element.get_text(" ", strip=True))
+        match = LABELLED_DATE.fullmatch(visible_body_text(element))
         if match:
             candidates.append(match[1])
 

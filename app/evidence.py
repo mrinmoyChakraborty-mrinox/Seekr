@@ -11,37 +11,66 @@ from .tables import table_text
 MAX_BYTES = 262_144
 
 
+def ordinal(value):
+    return int(value) if re.fullmatch(r"[+-]?[0-9]{1,9}", value) else None
+
+
+def list_number(item):
+    parent = item.parent
+    step = -1 if parent.has_attr("reversed") else 1
+    siblings = parent.find_all("li", recursive=False)
+    number = ordinal(parent.get("start", ""))
+    if number is None:
+        number = len(siblings) if step == -1 else 1
+    for sibling in siblings:
+        explicit = ordinal(sibling.get("value", ""))
+        if explicit is not None:
+            number = explicit
+        if sibling is item:
+            return number
+        number += step
+
+
+def inline_gap(previous, source):
+    if previous is source:
+        return " "
+    for between in source.previous_elements:
+        if between is previous:
+            break
+        if isinstance(between, Tag) and between.name == "br":
+            return " "
+        if isinstance(between, NavigableString) and not between.strip():
+            return " "
+    return ""
+
+
 def section_text(nodes):
     lines = []
-    previous_item = None
+    previous_source = previous_block = previous_item = None
     for node in nodes:
         source = getattr(node, "source_node", node)
-        text = visible(node).strip()
-        if not text:
+        text = visible(node)
+        if not text.strip():
             continue
-        item = source.find_parent("li") if isinstance(source, NavigableString) else None
-        if item is not None and item is not previous_item:
-            parent = item.parent
-            if parent.name == "ol":
-                start = parent.get("start", "1")
-                start = int(start) if re.fullmatch(r"-?\d{1,9}", start) else 1
-                position = sum(sibling.name == "li" for sibling in item.previous_siblings if isinstance(sibling, Tag))
-                explicit = item.get("value", "")
-                number = int(explicit) if re.fullmatch(r"-?\d{1,9}", explicit) else start + position
-                text = f"{number}. {text}"
-            else:
-                text = f"- {text}"
-        elif item is not None and lines:
-            lines[-1] += " " + text
-            continue
-        lines.append(text)
-        previous_item = item
-    return "\n".join(lines)
+        block = item = None
+        if isinstance(source, NavigableString):
+            block = source.find_parent(["p", "li", "blockquote", "div", "pre", "dd", "dt"])
+            item = source.find_parent("li")
+        if block is not None and block is previous_block:
+            lines[-1] += inline_gap(previous_source, source) + text
+        else:
+            if item is not None and item is not previous_item:
+                prefix = f"{list_number(item)}. " if item.parent.name == "ol" else "- "
+                text = prefix + text.lstrip()
+            lines.append(text)
+        previous_source, previous_block, previous_item = source, block, item
+    return "\n".join(line.strip() for line in lines)
 
 
 def chart_text(chart):
     lines = []
-    associated_tables = []
+    associated_tables = {}
+    has_values = False
     root = next(reversed(list(chart.parents)), chart)
     elements = [chart, *chart.find_all(True)]
     for element in elements:
@@ -53,19 +82,26 @@ def chart_text(chart):
                 target = root.find(id=ref)
                 if target is not None:
                     if target.name == "table":
-                        associated_tables.append(table_text(target))
+                        if ref not in associated_tables:
+                            associated_tables[ref] = target
                     else:
                         lines.append(visible(target))
+        label = element.get("data-label") or element.get("aria-label")
+        if label and (value := element.get("data-value")):
+            lines.append(f"{label}: {value}")
+            has_values = True
         if element.name in ("title", "desc", "text", "figcaption", "canvas"):
-            lines.append(visible(element))
+            lines.append(element.get_text(" ", strip=True))
     if not any(lines):
         lines.append(visible(chart))
-    lines.extend(associated_tables)
-    content = "\n".join(dict.fromkeys(line for line in lines if line))
-    image_only = (
-        chart.name == "img" or chart.find("img") is not None
-    ) and not associated_tables and chart.find(["svg", "canvas", "table"]) is None
-    return content, image_only or not content
+    lines.extend(table_text(table) for table in associated_tables.values())
+    content = "\n".join(line for line in lines if line)
+    has_table_data = any(
+        visible(cell).strip()
+        for table in [*chart.find_all("table"), *associated_tables.values()]
+        for cell in table.find_all("td")
+    )
+    return content, not (has_values or has_table_data)
 
 
 def fit_response(response, lines):
@@ -83,6 +119,19 @@ def fit_response(response, lines):
         else:
             high = middle - 1
     response.content = "\n".join(lines[:low])
+    if low == 0 and lines:
+        # Slice on Unicode character boundaries and measure the full JSON,
+        # including escapes and the partial warning.
+        line = lines[0]
+        low, high = 0, len(line)
+        while low < high:
+            middle = (low + high + 1) // 2
+            response.content = line[:middle]
+            if len(response.model_dump_json().encode("utf-8")) <= MAX_BYTES:
+                low = middle
+            else:
+                high = middle - 1
+        response.content = line[:low]
     return response
 
 
