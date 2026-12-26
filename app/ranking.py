@@ -15,6 +15,7 @@ DEFAULTS = dict(
     role=0.12,
     primary=0.20,
     copied=-0.22,
+    shared_snippet=-0.12,
     stale=-0.45,
     recent=0.035,
     version=0.50,
@@ -311,6 +312,34 @@ def reporting_year(row, title, evidence):
     return None
 
 
+def measurement_strength(text):
+    # A topic label alone is not evidence of work performed.
+    observed = bool(re.search(
+        r"\b(?:measured|benchmarked|we tested|i tested|we recorded|our tests showed)\b", text))
+    method = bool(re.search(
+        r"\b(?:methodology|test setup|test rig|test conditions|reproduction steps|"
+        r"raw data|test configuration|\d+ (?:runs|trials|samples|iterations))\b", text))
+    metric = bool(re.search(
+        r"\b\d+(?:\.\d+)?\s*(?:ms|ns|seconds?|fps|mb/s|gb/s|watts?|mhz|ghz|requests/s)\b", text))
+    if (observed and method) or (metric and (observed or method)):
+        return 1.0
+    if method and re.search(r"\bdatasets?\b", text):
+        return 0.5
+    if observed and re.search(r"\b(?:latency|throughput|runtime|speed|power|memory)\b", text):
+        return 0.5
+    return 0.0
+
+
+def promotional(text):
+    if re.search(r"\b(?:republished from|syndicated from|reprinted from|sponsored (?:post|by|content))\b", text):
+        return True
+    pitches = re.findall(
+        r"\b(?:buy now|shop now|check (?:the )?price|limited time|best deal|"
+        r"click here|our top pick|use (?:our )?code|order now)\b", text)
+    disclosure = re.search(r"\b(?:affiliate links?|earn (?:a )?commissions?)\b", text)
+    return len(pitches) >= 2 or bool(disclosure and pitches)
+
+
 def fingerprint(host, fields):
     # Ignore short boilerplate. Keep changed numbers and negations distinct.
     tokens = re.findall(r"\w+", " ".join(fields))
@@ -476,6 +505,7 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
     doc_query = bool(terms & DOCS)
     subjects = {t for t in terms - GENERIC if t.isalpha() and len(t) >= 3}
     ranked = []
+    snippets = {}
     # Mirrors participate in the same release comparison.
     newest = ()
     newest_local = ()
@@ -592,10 +622,13 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
         )
         if premature and period == year[0]:
             years = set()
-        measurement = bool(tokens & {"measured", "methodology", "dataset"})
-        independent = bool(
-            terms & {"independent", "benchmark", "measurements", "review"}
-        )
+        commercial = promotional(text)
+        measurement = measurement_strength(text) if topical and not annual else 0
+        independent = bool(terms & {"independent", "benchmark", "measurements", "review"})
+        research = independent or bool(terms & {
+            "benchmarks", "performance", "latency", "throughput", "methodology",
+            "experiments", "research", "measurement", "tests",
+        })
 
         signals = dict(
             language_mismatch=language_mismatch(query_script, key, fields),
@@ -609,10 +642,8 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
                 for p in phrases
             ),
             role=0,
-            primary=measurement and bool(tokens & terms),
-            independent_evidence=independent
-            and measurement
-            and bool(subjects & tokens),
+            primary=measurement if not commercial else 0,
+            independent_evidence=measurement if research and not commercial else 0,
             authority=named and not independent and not wrong_type and not repeated,
             documentation=topical
             and ((docs and doc_query) or (annual and investor and not wrong_type)),
@@ -624,7 +655,7 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
             period=bool(year and year[0] in years),
             wrong_period=premature or bool(year and years and year[0] not in years),
             stuffing=repeated,
-            copied=bool(tokens & {"affiliate", "sponsored", "syndicated"}),
+            copied=commercial,
             stale=inactive,
             recent=1 / (1 + age / 365) if (start or published) else 0,
             version=matched,
@@ -716,6 +747,30 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
         if start and not inactive and not listing(key) and signals["coverage"] and not annual and not history:
             effective_dates[index] = start
         ranked.append((score, key, result, mark, index))
+        snippet = fingerprint(host, (fields[1][:1200],))
+        if snippet and len(snippet[2]) >= 16:
+            # Prefer evidence of authorship over provider order. Ties are ambiguous.
+            quality = (not signals["copied"], signals["authority"] or signals["documentation"],
+                       signals["primary"], score)
+            snippets[index] = (snippet, quality)
+
+    # Compare only eligible snippets. Shared wording never removes a URL.
+    for i, (score, key, result, mark, index) in enumerate(ranked):
+        if index not in snippets:
+            continue
+        (host, facts, grams), quality = snippets[index]
+        if not quality[0]:  # Already demoted for promotional or syndicated content.
+            continue
+        if any(other != host and facts == other_facts and better > quality
+               and len(grams & other_grams) >= .8 * len(grams | other_grams)
+               for (other, other_facts, other_grams), better in snippets.values()):
+            score += w["shared_snippet"]
+            result["trust"] = round(min(1, max(0, score / ceiling)), 4)
+            ranked[i] = (score, key, result, mark, index)
+            coverage.pop(index, None)
+            if trace is not None:
+                trace[index]["parts"]["shared_snippet"] = w["shared_snippet"]
+                trace[index]["base"] = score
 
     # Prefer the latest eligible effective version, independent of upload date.
     if effective_dates:
