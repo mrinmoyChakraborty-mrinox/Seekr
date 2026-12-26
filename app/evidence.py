@@ -38,15 +38,16 @@ def inline_gap(previous, source):
         if between is previous:
             break
         if isinstance(between, Tag) and between.name == "br":
-            return " "
+            return "\n"
         if isinstance(between, NavigableString) and not between.strip():
-            return " "
+            return "\n" if "\n" in between else " "
     return ""
 
 
 def section_text(nodes):
     lines = []
     previous_source = previous_block = previous_item = None
+    preserve_indent = []
     for node in nodes:
         source = getattr(node, "source_node", node)
         text = visible(node)
@@ -56,15 +57,25 @@ def section_text(nodes):
         if isinstance(source, NavigableString):
             block = source.find_parent(["p", "li", "blockquote", "div", "pre", "dd", "dt"])
             item = source.find_parent("li")
+        code = block is not None and block.name == "pre"
+        if block is not None and block.name == "blockquote":
+            text = re.sub(r"(?<=[\w,)])[ \t]*[\r\n]+[ \t]*(?=[a-z])", " ", text)
         if block is not None and block is previous_block:
-            lines[-1] += inline_gap(previous_source, source) + text
+            gap = "" if code else inline_gap(previous_source, source)
+            if block.name == "blockquote" and gap == "\n":
+                gap = " "
+            lines[-1] += gap + text
         else:
             if item is not None and item is not previous_item:
                 prefix = f"{list_number(item)}. " if item.parent.name == "ol" else "- "
                 text = prefix + text.lstrip()
             lines.append(text)
+            preserve_indent.append(code)
         previous_source, previous_block, previous_item = source, block, item
-    return "\n".join(line.strip() for line in lines)
+    return "\n".join(
+        line.rstrip("\n") if code else line.strip()
+        for line, code in zip(lines, preserve_indent)
+    )
 
 
 def chart_text(chart):
