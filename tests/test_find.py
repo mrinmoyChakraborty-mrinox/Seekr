@@ -122,6 +122,7 @@ class RankingTests(unittest.TestCase):
             self.assertFalse(valid(dict(BODY, freshness=dict(max_age_days=days))))
         self.assertFalse(valid(dict(BODY, account={})))
 
+    @patch.dict("os.environ", FIND_REWRITE="0")
     @patch("app.discovery.public_search", return_value=[])
     def test_depth(self, search):
         discover(BODY)

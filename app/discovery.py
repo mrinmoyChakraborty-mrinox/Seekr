@@ -7,6 +7,7 @@ import re
 from collections import Counter
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from urllib.parse import unquote, urljoin
 
 import httpx
@@ -14,7 +15,7 @@ from bs4 import BeautifulSoup
 from dotenv import dotenv_values
 
 from .access import SITE, Access, origin, parse
-from .ranking import identity, normalize, rank
+from .ranking import ANNUAL, DOCS, identity, normalize, rank, words
 from .schemas import Failure, FindRequest, FindResponse
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -27,13 +28,13 @@ def count(**values):
         usage.update(values)
 
 
-def tavily_request(**payload):
+def tavily_request(*, timeout=15, **payload):
     key = os.getenv("TAVILY_API_KEY") or dotenv_values(
         ENV_FILE, encoding="utf-8-sig", interpolate=False
     ).get("TAVILY_API_KEY")
     if not key:
         raise Failure("internal")
-    with httpx.Client(trust_env=False, timeout=15, follow_redirects=False) as client:
+    with httpx.Client(trust_env=False, timeout=timeout, follow_redirects=False) as client:
         response = client.post(
             "https://api.tavily.com/search",
             headers={"Authorization": f"Bearer {key}"},
@@ -43,7 +44,7 @@ def tavily_request(**payload):
         return response.json()
 
 
-def public_search(query, depth="basic", client=None):
+def public_search(query, depth="basic", client=None, *, deadline=None):
     decoded = query
     for _ in range(4):
         expanded = normalize(unquote(decoded))
@@ -60,9 +61,17 @@ def public_search(query, depth="basic", client=None):
     ):
         raise Failure("blocked")
     search = client.search if client is not None else tavily_request
+    options = {}
+    if deadline is not None:
+        remaining = deadline - monotonic()
+        if remaining < 1:
+            raise TimeoutError
+        options["timeout"] = min(remaining, 6)
+        count(rewrite_requests=1)
     count(requests=1, **{depth: 1})
     try:
         reply = search(
+            **options,
             query=query,
             search_depth=depth,
             max_results=15,
@@ -158,21 +167,7 @@ def site_rows(body, url):
     return results
 
 
-async def find(req: FindRequest) -> FindResponse:
-    query = normalize(req.query)
-    if not query:
-        return FindResponse(results=[])
-    days = req.freshness.max_age_days if req.freshness else None
-    if req.source:
-        rows = await site_search(req.source.search_url, req.account)
-    else:
-        # Do not expose account-scoped requests to an external provider.
-        if req.account is not None:
-            raise Failure("blocked")
-        depth = (
-            "advanced" if days or len(query.split()) >= 9 or '"' in query else "basic"
-        )
-        rows = await asyncio.to_thread(public_search, query, depth)
+def safe_candidates(rows):
     if not isinstance(rows, list):
         raise Failure("internal")
     safe_rows = []
@@ -190,5 +185,111 @@ async def find(req: FindRequest) -> FindResponse:
         except (ValueError, TypeError, OverflowError, Failure):
             continue
         safe_rows.append(dict(row, score=score))
-    results = await asyncio.to_thread(rank, safe_rows, query, req.role, days)
-    return FindResponse(results=results)
+    return safe_rows
+
+
+def primary_reason(entry, query):
+    if not entry["status"].startswith("rank "):
+        return None
+    parts = entry["parts"]
+    if not entry["script_match"] or entry["obsolete"]:
+        return None
+    if any(parts.get(k) for k in ("preview", "wrong_period", "wrong_document",
+                                   "copied", "mismatch", "stuffing")):
+        return None
+    # For shared scripts an explicit locale must have independent support.
+    # An uncertain match should not suppress a second search.
+    locale = entry["locale"]
+    if locale:
+        from .ranking import SCRIPT_CODES, dominant_script
+        codes = SCRIPT_CODES.get(dominant_script(query), ())
+        if len(codes) > 1 and locale not in words(query):
+            return None
+    if parts.get("primary") and words(query) & {
+        "measurement", "measurements", "measured", "research", "study", "studies",
+        "dataset", "datasets", "methodology", "benchmark", "benchmarks", "experiment",
+    }:
+        return "measurement, methodology or dataset evidence"
+    if parts.get("authority") and parts.get("documentation"):
+        return "matching organization and documentation/investor context"
+    return None
+
+
+def rewrite(query, role):
+    # Append fixed intent hints only. Never interpolate user-supplied role text.
+    terms = words(query)
+    if ANNUAL.search(query.casefold()):
+        hint = "official investor relations filings"
+    elif terms & DOCS or (terms & {"api", "sdk"} and words(role or "") & {"developer", "engineer"}):
+        hint = "official documentation"
+    elif terms & {"benchmark", "measurements", "dataset"}:
+        hint = "original research methodology"
+    else:
+        hint = "official source"
+    additions = [word for word in hint.split() if word not in terms]
+    return query + " " + " ".join(additions) if additions else query
+
+
+def first_pass(rows, query, role, days, trace=None):
+    candidates = safe_candidates(rows)
+    if trace is None:
+        trace = {}
+    results = rank(candidates, query, role, days, trace=trace)
+    qualifying = [(int(entry["status"].split()[1]), candidates[i]["url"], reason)
+                  for i, entry in trace.items() if (reason := primary_reason(entry, query))]
+    return candidates, FindResponse(results=results), min(qualifying, default=None)
+
+
+async def find(req: FindRequest, *, diagnostic=None) -> FindResponse:
+    deadline = monotonic() + 18
+    # Collapse spacing outside exact phrases without normalizing identifiers.
+    query = re.sub(r'"[^"]*"|\s+', lambda m: " " if m[0].isspace() else m[0], req.query.strip())
+    if not query:
+        return FindResponse(results=[])
+    days = req.freshness.max_age_days if req.freshness else None
+    if req.source:
+        rows = await site_search(req.source.search_url, req.account)
+        results = await asyncio.to_thread(rank, safe_candidates(rows), query, req.role, days)
+        return FindResponse(results=results)
+    if req.account is not None:
+        raise Failure("blocked")
+    depth = "advanced" if days or len(query.split()) >= 9 or '"' in query else "basic"
+    rows = await asyncio.to_thread(public_search, query, depth)
+    trace = {} if diagnostic is not None else None
+    candidates, first, primary = await asyncio.to_thread(first_pass, rows, query, req.role, days, trace)
+    enabled = os.getenv("FIND_REWRITE", "1").strip().lower() not in {"0", "false", "off", "no"}
+    if diagnostic is not None:
+        diagnostic["scores"] = [dict(url=row["url"], **trace[i]) for i, row in enumerate(candidates)]
+        diagnostic["primary"] = primary
+        diagnostic["first"] = [r.get("url") for r in rows if isinstance(r, dict)]
+    skip = ("disabled" if not enabled else "primary found" if primary else
+            "insufficient time" if deadline - monotonic() < 2 else None)
+    if skip:
+        if diagnostic is not None:
+            diagnostic["decision"] = skip
+        return first
+    alternative = rewrite(query, req.role)
+    if alternative == query:
+        if diagnostic is not None:
+            diagnostic["decision"] = "no change to query"
+        return first
+    try:
+        # Bound both the second provider call and the merged ranking pass.
+        async with asyncio.timeout(deadline - monotonic()):
+            extra = await asyncio.to_thread(public_search, alternative, "basic", deadline=deadline)
+            if diagnostic is not None:
+                diagnostic["second"] = [r.get("url") for r in extra if isinstance(r, dict)]
+                diagnostic["decision"] = "second search completed"
+            additions = safe_candidates(extra)
+            if not additions:
+                return first
+            combined = candidates + additions
+            merged = await asyncio.to_thread(rank, combined, query, req.role, days, trace=trace)
+            if diagnostic is not None:
+                diagnostic["scores"] = [dict(url=row["url"], **trace[i]) for i, row in enumerate(combined)]
+            return FindResponse(results=merged) if merged else first
+    except Exception:
+        if diagnostic is not None:
+            diagnostic["decision"] = "retry failed or timed out"
+        # Optional discovery must not discard a successful first response.
+        return first

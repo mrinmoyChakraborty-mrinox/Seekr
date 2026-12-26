@@ -229,9 +229,7 @@ def dominant_script(text):
     return None
 
 
-def language_mismatch(script, key, fields):
-    if not script:
-        return 0
+def locale_hint(key):
     host, path = key[1], key[3].casefold()
     hints = [value.lower() for name, value in key[4] if name.lower() in {"lang", "locale", "language"}]
     hints.append(path.strip("/").split("/", 1)[0])
@@ -240,16 +238,23 @@ def language_mismatch(script, key, fields):
     for hint in hints:
         code = re.split("[-_]", hint)[0]
         if code in KNOWN_CODES and re.fullmatch(r"[a-z]{2}(?:[-_][a-z]{2,4}){0,2}", hint):
-            if code not in SCRIPT_CODES[script]:
-                return 1
-            break
+            return code
+    return None
+
+
+def language_mismatch(script, key, fields):
+    if not script:
+        return 0
+    code = locale_hint(key)
+    if code and code not in SCRIPT_CODES[script]:
+        return 1
     # A translated title may retain Latin product names and code examples.
     samples = [dominant_script(field) for field in fields]
     return sum(bool(sample and not set(SCRIPT_CODES[script]).intersection(SCRIPT_CODES[sample]))
                for sample in samples) / 2
 
 
-def rank(rows, query, role=None, days=None, today=None):
+def rank(rows, query, role=None, days=None, today=None, *, trace=None):
     today = today or date.today()
     w = weights()
     q = normalize(query).casefold()
@@ -274,6 +279,7 @@ def rank(rows, query, role=None, days=None, today=None):
     ranked = []
     # Mirrors participate in the same release comparison.
     newest = ()
+    newest_local = ()
     compare_docs = doc_query and not requested and not year and not target
     if compare_docs:
         rows = list(rows)
@@ -287,8 +293,14 @@ def rank(rows, query, role=None, days=None, today=None):
             pub = parsed(row.get("published_date") or row.get("date"))
             if pub and (pub > cutoff or (days and (today - pub).days > days)):
                 continue
-            newest = max(newest, doc_release(row, key))
-    for row in rows:
+            release = doc_release(row, key)
+            newest = max(newest, release)
+            if query_script and not language_mismatch(query_script, key, (row.get("title") or "", "")):
+                newest_local = max(newest_local, release)
+    doc_groups = {}
+    for index, row in enumerate(rows):
+        if trace is not None:
+            trace[index] = {"status": "invalid URL"}
         key = identity(row.get("url"))
         if not key:
             continue
@@ -309,6 +321,8 @@ def rank(rows, query, role=None, days=None, today=None):
             parsed(effective[1]) if effective else None
         )
         end = parsed(row.get("expires"))
+        if trace is not None:
+            trace[index]["status"] = "outside date window"
         if (start or published or cutoff) > cutoff or (end and end < cutoff):
             continue
         if days and published and (today - published).days > days:
@@ -362,7 +376,19 @@ def rank(rows, query, role=None, days=None, today=None):
             or re.search(r"\bend[- ]of[- ]life\b", text)
         )
         release = doc_release(row, key) if compare_docs else ()
-        older = bool(release and release < newest)
+        # A rolling major/minor branch can refer to the latest patch.
+        branch = re.search(r"/v?(\d{1,3})(?:/|$)", path)
+        if compare_docs and not release and branch:
+            release = (int(branch[1]),)
+        # A translated rolling branch may be one minor ahead of the newest
+        # available local manual. Do not classify that adjacent branch as obsolete.
+        reference = newest
+        if (len(newest_local) >= 2 and len(newest) >= 2
+                and newest_local[0] == newest[0]
+                and newest[1] - newest_local[1] <= 1
+                and not language_mismatch(query_script, key, fields)):
+            reference = newest_local
+        older = bool(release and release < reference[:len(release)])
         premature = bool(
             annual and year and early_publication(fields[1], published, int(year[0]))
         )
@@ -410,6 +436,14 @@ def rank(rows, query, role=None, days=None, today=None):
             mismatch=bool(requested and found and not matched),
         )
         score = sum(w[k] * v for k, v in signals.items())
+        if trace is not None:
+            trace[index] = dict(status="no relevance", base=score,
+                                locale=locale_hint(key),
+                                script_match=bool(query_script and not signals["language_mismatch"]
+                                                  and any(dominant_script(f) == query_script for f in fields)),
+                                obsolete=bool(legacy or older or signals["stale"] or unstable(row, key)),
+                                parts={k: round(w[k] * v, 6) for k, v in signals.items() if v},
+                                release=release, newest=newest, ceiling=ceiling)
         if not (signals["coverage"] or signals["provider"] or signals["exact"]):
             continue
         reasons = [
@@ -432,11 +466,50 @@ def rank(rows, query, role=None, days=None, today=None):
             trust=round(min(1, max(0, score / ceiling)), 4),
             why=why,
         )
-        ranked.append((score, key, result, fingerprint(host, fields)))
+        # Only compare relevant documentation. Keep unidentified languages neutral.
+        group = "other"
+        if compare_docs and (docs or tokens & DOCS) and (subjects & tokens):
+            if any(signals[k] for k in ("legacy", "stale", "prerelease", "preview")):
+                group = "outdated_or_preview"
+            elif signals["language_mismatch"]:
+                group = "translated"
+            elif newest and not release and not named and not (context & {"stable", "current"}):
+                group = "unverified_version"
+            elif query_script and any(dominant_script(f) == query_script for f in fields):
+                group = "current_match"
+        doc_groups[index] = group
+        ranked.append((score, key, result, fingerprint(host, fields), index))
+
+    # Keep current documentation ahead of outdated copies, then prefer the
+    # query language among current copies. Never penalize a missing alternative.
+    floor = None
+    for group in ("outdated_or_preview", "translated", "current_match"):
+        if group == "current_match":
+            # An unversioned third-party copy cannot establish currentness.
+            for item in ranked:
+                if doc_groups[item[4]] == "unverified_version":
+                    floor = item[0] if floor is None else max(floor, item[0])
+        positions = [i for i, item in enumerate(ranked) if doc_groups[item[4]] == group]
+        if not positions:
+            continue
+        for i in positions:
+            base, key, result, mark, index = ranked[i]
+            score = base
+            if floor is not None and base <= floor:
+                # Preserve ordering within the group and stay below the ceiling.
+                score = floor + (ceiling - floor) * .01 / (1 + floor - base)
+                result["trust"] = round(min(1, max(0, score / ceiling)), 4)
+                ranked[i] = (score, key, result, mark, index)
+        floor = max(ranked[i][0] for i in positions)
+    if trace is not None:
+        for score, _, result, _, index in ranked:
+            trace[index].update(status="not selected", group=doc_groups[index],
+                                adjustment=score-trace[index]["base"], score=score,
+                                trust=result["trust"])
     seen = set()
     output = []
     kept = []
-    for _, key, item, mark in sorted(ranked, key=lambda x: x[0], reverse=True):
+    for _, key, item, mark, index in sorted(ranked, key=lambda x: x[0], reverse=True):
         if len(output) == 10:
             break
         if key in seen or duplicate(mark, kept) or len(encode(output + [item])) > 65536:
@@ -445,6 +518,8 @@ def rank(rows, query, role=None, days=None, today=None):
         if mark:
             kept.append(mark)
         output.append(item)
+        if trace is not None:
+            trace[index]["status"] = f"rank {len(output)}"
     return output
 
 
