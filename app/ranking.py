@@ -188,10 +188,16 @@ def parsed(value):
 
 
 def query_date(query):
+    query = normalize(query).casefold()
+    # Require an applicability phrase so "published on" and "released on" don't match.
+    policy = r"polic(?:y|ies)|regulations?|laws?|rules?"
+    match = re.search(
+        rf"\b(?:as of|in (?:force|effect) on|effective on|(?:{policy}) on)\s+({DATE_TEXT})\b",
+        query,
+    )
     # A balance sheet "as of" date describes the accounts, not publication.
-    match = re.search(rf"\b(?:as of|in (?:force|effect) on)\s+({DATE_TEXT})\b", query)
     if (match and match[0].startswith("as of") and FINANCIAL.search(query)
-            and not re.search(r"\b(?:policy|regulation|law|rule|in effect|in force)\b", query)):
+            and not re.search(rf"\b(?:{policy}|in effect|in force)\b", query)):
         return None
     return calendar_day(match[1], month_start=True) if match else None
 
