@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><title>Quotes to Scrape</title></head><body>
+<div class="container">
+  <div class="header"><h1><a href="/">Quotes to Scrape</a></h1>
+    <p><a href="/login">Login</a></p></div>
+  <div class="quotes"></div>
+  <script>
+    const entries = [
+      "A lighthouse can be seen from the harbour even in the middle of a storm.",
+      "Every page in this notebook records a different journey across the hills.",
+      "The first train of the day reached the station just before sunrise."
+    ];
+    for (const text of entries) {
+      const quote = document.createElement("div");
+      quote.className = "quote";
+      quote.textContent = text;
+      document.querySelector(".quotes").appendChild(quote);
+    }
+  </script>
+  <nav><a href="/page/2">Next</a></nav>
+</div>
+<footer>Site credits</footer></body></html>

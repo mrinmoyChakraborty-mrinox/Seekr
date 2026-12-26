@@ -1,0 +1,36 @@
+# Python bytecode and test/tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local Python environments and builds
+.venv/
+venv/
+.envrc
+build/
+dist/
+*.egg-info/
+
+# Secrets and machine-local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Benchmark local artifacts (may contain private handles)
+benchmark-results/
+benchmark-logs/
+*.log
+
+# Node dependencies and editor/OS files
+node_modules/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
