@@ -234,7 +234,10 @@ stress_inspect.py
 ## Limitations and next steps
 
 - Publication-date extraction for `/open` is pending; it currently returns null.
-- PDF extraction is not implemented.
+- Text PDFs use a time-limited pypdf worker with page labels. Extraction stops at 400 pages or 4 Mi characters. Scanned images need OCR. Encrypted files are blocked.
+- Anonymous pages can reuse bounded in-memory snapshots after conditional HTTP validation or identical content. Account requests and scoped benchmark hosts bypass these caches.
+- Repeated slice titles have document-order part numbers. Long prose can overlap by one short sentence. Table slices repeat headers and can show a matching row label. Explicit effective dates and expiration dates influence ranking.
+- Run `python -m pytest tests/test_inspect_diagnostics.py -qs` for offline timing and context diagnostics. The synthetic table test counts words and punctuation in visible source text and both JSON responses using the same tokenizer. This is not a model-specific token count.
 - Login and injection detection are heuristic; page text is treated as untrusted evidence.
 - Pages requiring third-party JavaScript, unusual login flows or dynamic resources may be incomplete. Browser sandbox protection remains enabled.
 - Token counts approximate four characters per token; context savings have not been measured across the benchmark.

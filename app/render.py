@@ -64,6 +64,7 @@ async def render(page: Page, access: Access):
             try:
                 await tab.wait_for_function(
                     """() => document.body && document.body.innerText.trim().length > 0
+                    && !document.querySelector('main [aria-busy="true"], main[aria-busy="true"]')
                     && !/^loading[. …]*$/i.test(document.body.innerText.trim())""",
                     timeout=3000,
                 )
