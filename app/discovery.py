@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 from dotenv import dotenv_values
 
 from .access import SITE, Access, origin, parse
-from .ranking import ANNUAL, DOCS, ROLE_TERMS, evidence_needs, history_intent, identity, listing, normalize, rank, words
+from .ranking import ANNUAL, DOCS, ROLE_TERMS, evidence_needs, history_intent, identity, listing, normalize, rank, role_terms, words
 from .schemas import Failure, FindRequest, FindResponse
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -473,6 +473,49 @@ async def initial_search(query, depth, deadline):
             await asyncio.sleep(delay)
 
 
+def result_reason(row, wanted, audience):
+    snippet = re.sub(
+        r"^(?:(?:Exact match|Role match|Requested year|Requested version|Check status|Commercial or copied)\. )+",
+        "", row.why,
+    )
+    title = normalize(row.title) if row.title != row.url else ""
+    snippet = normalize(snippet) if snippet != row.url else ""
+    parts = re.split(r"(?<=[.!?])\s+|\n+", snippet)
+    def relevance(part):
+        terms = words(part)
+        return (len(terms & wanted), len(terms & audience))
+
+    excerpt = max(parts, key=relevance)
+    terms = words(title + " " + snippet)
+    reasons = []
+    for phrase in ("annual report", "balance sheet", "release notes", "route map",
+                   "technical documentation", "financial statements", "test results"):
+        if words(phrase) <= wanted and any(phrase in s.casefold() for s in (title, snippet)):
+            reasons.append(f"Mentions {phrase}.")
+            wanted = wanted - words(phrase)
+            break
+    matches = sorted(terms & wanted, key=lambda t: (not t.isdigit(), -len(t), t))
+    if matches:
+        reasons.append("Matches " + ", ".join(matches[:4]) + ".")
+    role_hits = sorted(terms & audience)
+    if role_hits:
+        reasons.append("Role-related terms include " + " and ".join(role_hits[:2]) + ".")
+    if row.date and str(row.date)[:4] in wanted:
+        reasons.append(f"Result dated {row.date}.")
+    if excerpt and excerpt != title:
+        evidence = "Excerpt - " + excerpt
+    elif title:
+        evidence = "Title - " + title
+    else:
+        return row.url[:300]
+    # Reserve room for evidence even when matched terms are unusually long.
+    prefix = " ".join(reasons)
+    if len(prefix) > 180:
+        prefix = prefix[:179].rstrip() + "…"
+    reason = f"{prefix} {evidence}".strip()
+    return reason if len(reason) <= 300 else reason[:299].rstrip() + "…"
+
+
 async def find(req: FindRequest, *, diagnostic=None) -> FindResponse:
     started = perf_counter()
     try:
@@ -484,7 +527,14 @@ async def find(req: FindRequest, *, diagnostic=None) -> FindResponse:
         metrics("request", started, error=category(exc))
         raise
     metrics("request", started, final=len(response.results))
-    return response
+    # Follow-up searches consume the original snippets. Format only the final response.
+    terms = words(req.query)
+    wanted = terms - set("a an the and or in of on to for from with is are was were what when who where how its that".split())
+    audience = role_terms(req.role, terms)[1]
+    results = [row.model_copy(update={"why": result_reason(row, wanted, audience)})
+               for row in response.results]
+    formatted = response.model_copy(update={"results": results})
+    return formatted if len(formatted.model_dump_json().encode()) <= 65536 else response
 
 
 async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
