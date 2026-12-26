@@ -517,6 +517,8 @@ def normalize(root, statuses=None):
                     status = tag["data-status"].strip().casefold()
                     break
         for part in normalized_parts(node):
+            if isinstance(node, NavigableString) and part is not node:
+                part.source_node = node
             if status and STATUS_WORD.fullmatch(status):
                 statuses[id(part)] = status
             yield part
@@ -837,7 +839,7 @@ def build(html, req, final_url, *, document=False, after_render=False):
     stream = list(
         normalize(root, statuses if soup.find(attrs={"data-status": True}) else None)
     )
-    snapshot = Snapshot(stream, {}, warnings, published_on=published_on)
+    snapshot = Snapshot(stream, {}, warnings, published_on, published_on=published_on)
     scope = (
         hmac.digest(_KEY, req.account.model_dump_json().encode(), "sha256").hex()
         if req.account
