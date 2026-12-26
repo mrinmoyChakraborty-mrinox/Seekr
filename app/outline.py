@@ -2,9 +2,11 @@ from copy import deepcopy
 from itertools import groupby
 from urllib.parse import unquote
 import asyncio
+import socket
 import hashlib
 import hmac
 import json
+import time
 from collections import Counter, OrderedDict
 from threading import Lock
 import subprocess
@@ -18,10 +20,11 @@ from datetime import date
 from html import unescape
 from dataclasses import dataclass
 
+import httpx
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
-from .diagnostics import extracted
-from .access import Access
+from .diagnostics import add_ms, error_category, extracted, mark
+from .access import Access, RetryLater
 from .publication import publication_date
 from .render import render
 from .schemas import Failure, InspectResponse, Slice, Warning
@@ -206,6 +209,386 @@ def unique_warnings(*groups):
     return output
 
 
+NOISE_WORDS = {
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "by",
+    "did",
+    "do",
+    "does",
+    "for",
+    "from",
+    "had",
+    "has",
+    "have",
+    "in",
+    "into",
+    "is",
+    "it",
+    "its",
+    "of",
+    "on",
+    "or",
+    "per",
+    "reported",
+    "show",
+    "showed",
+    "shown",
+    "the",
+    "their",
+    "to",
+    "was",
+    "were",
+    "what",
+    "which",
+    "who",
+    "with",
+    "year",
+    "years",
+    "both",
+    "each",
+    "respectively",
+    "please",
+    "give",
+    "find",
+    "according",
+    "company",
+    "corporation",
+    "inc",
+    "ltd",
+    "llc",
+    "annual",
+    "report",
+    "reports",
+    "consolidated",
+    "statement",
+    "statements",
+    "financial",
+    "fiscal",
+    "period",
+    "ended",
+    "end",
+    "ending",
+    "during",
+    "between",
+    "compare",
+    "comparison",
+    "versus",
+    "vs",
+    "and/or",
+    "also",
+    "that",
+    "this",
+    "these",
+    "those",
+    "on",
+    "for",
+    "about",
+    "regarding",
+    "under",
+    "using",
+    "use",
+    "value",
+    "values",
+    "amount",
+    "amounts",
+    "figure",
+    "figures",
+    "line",
+    "item",
+    "items",
+}
+
+STATEMENT_PATTERNS = {
+    "balance_sheet": re.compile(
+        r"\bbalance sheets?\b|\bstatements? of financial position\b|"
+        r"\bfinancial position\b|\bstatements? of assets and liabilities\b",
+        re.I,
+    ),
+    "cash_flow": re.compile(
+        r"\bstatements? of cash flows?\b|\bcash flows?\b|"
+        r"\bchanges? in cash\b|\bcash flow statements?\b",
+        re.I,
+    ),
+    "income": re.compile(
+        r"\bstatements? of (?:operations|income|earnings)\b|"
+        r"\bincome statements?\b|\bresults of operations\b|"
+        r"\bstatements? of profit and loss\b",
+        re.I,
+    ),
+    "equity": re.compile(
+        r"\bstatements? of (?:stockholders'?|shareholders'?|changes in )?equity\b",
+        re.I,
+    ),
+    "comprehensive": re.compile(r"\bcomprehensive (?:income|loss)\b", re.I),
+    "notes": re.compile(
+        r"\bnotes? to (?:the )?(?:consolidated )?financial statements?\b", re.I
+    ),
+}
+
+FLOW_ROW = re.compile(
+    r"^(?:change[sd]? in|increase[sd]? in|decrease[sd]? in|net (?:change|increase|decrease) in|"
+    r"proceeds? from|payments? (?:for|of|to)|purchases? of|sales? (?:of|and maturities?)|"
+    r"maturities? of|effect of (?:exchange|foreign|currency)|adjustments? (?:to|for)|"
+    r"cash (?:provided|used|generated|flows?)|cash flows? (?:from|used|provided)|"
+    r"repayments? (?:of|on)|issuance of|dividends? paid|repurchases? of|"
+    r"income taxes paid|interest paid)\b",
+    re.I,
+)
+FLOW_METRIC = re.compile(
+    r"^(?:change[sd]? in|increase[sd]? in|decrease[sd]? in|proceeds? from|"
+    r"cash flows? from|cash (?:provided|used|generated) by|net cash (?:provided|used))\b",
+    re.I,
+)
+GENERIC_LABELS = {
+    ("metric",),
+    ("item",),
+    ("line", "item"),
+    ("description",),
+    ("account",),
+    ("amount",),
+    ("value",),
+    ("name",),
+    ("type",),
+    ("note",),
+    ("notes",),
+    ("total",),
+    ("other",),
+    ("miscellaneous",),
+}
+UNIT_PATTERN = re.compile(
+    r"\b(?:usd|eur|gbp|inr|jpy|cny|us\$|thousands?|millions?|billions?|"
+    r"units?|shares?|percent|percentage|per share)\b|[$€£₹]",
+    re.I,
+)
+
+
+def stem_word(word):
+    word = word.casefold()
+    irregular = {
+        "inventories": "inventory",
+        "liabilities": "liability",
+        "equities": "equity",
+        "expenses": "expense",
+        "revenues": "revenue",
+        "activities": "activity",
+        "securities": "security",
+        "losses": "loss",
+        "gains": "gain",
+        "shares": "share",
+        "earnings": "earning",
+        "receivables": "receivable",
+        "payables": "payable",
+        "assets": "asset",
+        "investments": "investment",
+        "equivalents": "equivalent",
+        "amounts": "amount",
+        "years": "year",
+        "millions": "million",
+        "billions": "billion",
+        "thousands": "thousand",
+        "percentages": "percentage",
+    }
+    if word in irregular:
+        return irregular[word]
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 4 and word.endswith(("sses", "shes", "ches", "xes")):
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]
+    return word
+
+
+def normalized_tokens(text):
+    return [stem_word(word) for word in re.findall(r"[a-z0-9]+", text.casefold())]
+
+
+def phrase_in_tokens(tokens, phrase):
+    if not phrase or len(phrase) > len(tokens):
+        return False
+    width = len(phrase)
+    return any(
+        tuple(tokens[i : i + width]) == tuple(phrase)
+        for i in range(len(tokens) - width + 1)
+    )
+
+
+def statement_types(text):
+    return frozenset(
+        name for name, pattern in STATEMENT_PATTERNS.items() if pattern.search(text)
+    )
+
+
+def unit_terms(text):
+    return frozenset(
+        stem_word(word) for word in UNIT_PATTERN.findall(text or "") if word.strip()
+    )
+
+
+def is_flow_row(label):
+    return bool(FLOW_ROW.match(clean(label)))
+
+
+def is_flow_metric(tokens):
+    return bool(FLOW_METRIC.match(" ".join(tokens)))
+
+
+def metric_matches_row(metric_tokens, row_label):
+    if not metric_tokens:
+        return False
+    row_tokens = normalized_tokens(row_label)
+    if not phrase_in_tokens(row_tokens, metric_tokens):
+        return False
+    flow_metric = is_flow_metric(metric_tokens)
+    flow_row = is_flow_row(row_label)
+    if flow_row and not flow_metric:
+        return False
+    if flow_metric and not flow_row:
+        return False
+    return True
+
+
+def _clean_metric_tokens(tokens):
+    while tokens and tokens[0] in NOISE_WORDS:
+        tokens = tokens[1:]
+    while tokens and tokens[-1] in NOISE_WORDS:
+        tokens = tokens[:-1]
+    return tokens
+
+
+def extract_requested_metrics(query, candidate_labels=()):
+    """Extract complete metric phrases, preferring labels that occur verbatim."""
+    if not query:
+        return []
+    q_tokens = normalized_tokens(query)
+    if not q_tokens:
+        return []
+    matches = []
+    seen_labels = set()
+    for label in candidate_labels:
+        label_tokens = normalized_tokens(label)
+        if not label_tokens or len(label_tokens) > 12:
+            continue
+        if tuple(label_tokens) in GENERIC_LABELS:
+            continue
+        key = tuple(label_tokens)
+        if key in seen_labels:
+            continue
+        if not any(ch.isalpha() for ch in label):
+            continue
+        seen_labels.add(key)
+        width = len(label_tokens)
+        for start in range(0, len(q_tokens) - width + 1):
+            if tuple(q_tokens[start : start + width]) == key:
+                matches.append((start, start + width, label_tokens))
+                break
+    chosen = []
+    occupied = set()
+    for start, end, tokens in sorted(
+        matches,
+        key=lambda item: (-(item[1] - item[0]), item[0], -sum(map(len, item[2]))),
+    ):
+        if occupied.intersection(range(start, end)):
+            continue
+        chosen.append((start, tokens))
+        occupied.update(range(start, end))
+    chosen.sort(key=lambda item: item[0])
+    metrics = []
+    seen = set()
+    for _, tokens in chosen:
+        key = tuple(tokens)
+        if key not in seen:
+            seen.add(key)
+            metrics.append(key)
+    if metrics:
+        return metrics
+    # Fallback for queries without a matching table label: protect common
+    # compound financial phrases, strip statement/instruction words, split on
+    # explicit connectors.
+    text = clean(query)
+    protected = []
+    compound = re.compile(
+        r"\b(?:cash and cash equivalents?|property and equipment|"
+        r"accounts payable and accrued (?:liabilities|expenses)|"
+        r"selling,? general and administrative|research and development|"
+        r"depreciation and amortization|total current assets|total current liabilities|"
+        r"total assets|total liabilities|total (?:stockholders|shareholders)'? equity|"
+        r"net (?:income|loss|sales|revenue)|gross (?:profit|margin)|"
+        r"operating (?:income|expenses|activities)|short[- ]term investments?|"
+        r"long[- ]term investments?|retained earnings|accounts receivable|"
+        r"accounts payable|merchandise inventories|inventories|inventory)\b",
+        re.I,
+    )
+
+    def protect(match):
+        protected.append(match[0])
+        return f" __M{len(protected) - 1}__ "
+
+    text = compound.sub(protect, text)
+    for pattern in STATEMENT_PATTERNS.values():
+        text = pattern.sub(" ", text)
+    text = re.sub(r"\b(?:19|20)\d{2}\b", " ", text)
+    text = re.sub(
+        r"\b(?:in|amounts? in|expressed in|reported in)\s+"
+        r"(?:(?:usd|eur|gbp|inr|jpy|cny|us\$)\s+)?"
+        r"(?:thousands?|millions?|billions?|units?|shares?)\b",
+        " ",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(
+        r"\(\s*(?:usd|eur|gbp|inr|\$)?\s*(?:in\s+)?(?:thousands?|millions?|billions?)\s*\)",
+        " ",
+        text,
+        flags=re.I,
+    )
+    segments = re.split(
+        r"\s*(?:[,;.]|\b(?:and|versus|vs\.?|compared (?:with|to)|for|from|in|on|as of|of)\b)\s*",
+        text,
+        flags=re.I,
+    )
+    metrics = []
+    for segment in segments:
+        for index, phrase in enumerate(protected):
+            segment = segment.replace(f"__M{index}__", phrase)
+        tokens = _clean_metric_tokens(normalized_tokens(segment))
+        # Drop pure instruction words that survive at the edges.
+        if not tokens or not any(ch.isalpha() for ch in " ".join(tokens)):
+            continue
+        if all(token in NOISE_WORDS for token in tokens):
+            continue
+        if len(tokens) > 10:
+            continue
+        key = tuple(tokens)
+        if key not in metrics:
+            metrics.append(key)
+    return metrics
+
+
+def extract_entities(query):
+    """Conservatively find quoted names or company-like proper-noun phrases."""
+    entities = []
+    for quoted in re.findall(r'"([^"]{2,80})"|\'([^\']{2,80})\'', query):
+        value = clean(quoted[0] or quoted[1])
+        if value:
+            entities.append(value)
+    for match in re.finditer(
+        r"\b((?:[A-Z][\w&.'-]*(?:\s+|$)){2,5}?)"
+        r"(?=\s+(?:Inc|Corp|Corporation|Company|Ltd|Limited|LLC|PLC|Group|Holdings)\b)",
+        query,
+    ):
+        value = clean(match[1])
+        if value and value.casefold() not in NOISE_WORDS:
+            entities.append(value)
+    return entities
+
+
 @dataclass
 class Piece:
     info: Slice
@@ -219,6 +602,8 @@ class Piece:
     row_labels: tuple[str, ...] = ()
     summary: bool = False
     years: frozenset[str] = frozenset()
+    statement: frozenset[str] = frozenset()
+    units: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -234,12 +619,13 @@ class Snapshot:
         return self.pieces[slice_id]
 
     def rank(self, words, as_of=None):
-        return [piece for piece, _, _ in self._scored(words, as_of)]
+        return [piece for piece, _, _ in self._scored(words, as_of, " ".join(words))]
 
-    def _scored(self, words, as_of):
-        """Weight matches by rarity across all slices before applying the reply cap."""
+    def _scored(self, words, as_of, query=None):
+        """Weight matches by rarity and financial structure before the reply cap."""
         terms = set(words)
         pairs = set(zip(words, words[1:]))
+        query_text = query if query is not None else " ".join(words)
         phrase = " " + " ".join(words) + " "
         frequency = Counter()
         matches = []
@@ -250,6 +636,21 @@ class Snapshot:
             adjacent = pairs.intersection(zip(tokens, tokens[1:]))
             exact = len(words) > 1 and phrase in " " + " ".join(tokens) + " "
             return hits, adjacent, exact
+
+        candidate_labels = [
+            label for piece in self.pieces.values() for label in piece.row_labels
+        ]
+        requested_metrics = extract_requested_metrics(query_text, candidate_labels)
+        requested_years = set(re.findall(r"\b(?:19|20)\d{2}\b", query_text)) or {
+            w for w in terms if re.fullmatch(r"(?:19|20)\d{2}", w)
+        }
+        requested_statement = statement_types(query_text)
+        requested_units = unit_terms(query_text)
+        requested_entities = [
+            normalized_tokens(entity)
+            for entity in extract_entities(query_text)
+            if normalized_tokens(entity)
+        ]
 
         for piece in self.pieces.values():
             body = piece.body or " ".join(
@@ -272,22 +673,60 @@ class Snapshot:
                 (weights[a] + weights[b]) / 2 for a, b in sorted(adjacent)
             )
 
-        requested_years = {w for w in terms if re.fullmatch(r"(?:19|20)\d{2}", w)}
-        statement = "balance sheet" in phrase or "financial position" in phrase
-
         def relevance(item):
             piece, heading, body = item
             value = 1.5 * score(heading) + score(body)
             if value and piece.info.kind == "table" and body[0]:
                 value *= 1.25
-                if requested_years and piece.years:
-                    value *= 0.45 + len(requested_years & piece.years) / len(
-                        requested_years
+                if requested_years:
+                    if piece.years:
+                        overlap = len(requested_years & piece.years)
+                        if overlap == 0:
+                            value *= 0.18
+                        elif overlap == len(requested_years):
+                            value *= 1.4
+                        else:
+                            value *= 0.6 + 0.5 * overlap / len(requested_years)
+                    else:
+                        value *= 0.75
+                if requested_statement:
+                    if piece.statement:
+                        if requested_statement & piece.statement:
+                            value *= 1.9
+                        else:
+                            value *= 0.28
+                    else:
+                        value *= 0.85
+                if requested_metrics and piece.row_labels:
+                    matched = sum(
+                        1
+                        for metric in requested_metrics
+                        if any(
+                            metric_matches_row(metric, label)
+                            for label in piece.row_labels
+                        )
                     )
-                if statement and re.search(
-                    r"balance sheets?|financial position", piece.info.title, re.I
-                ):
-                    value *= 1.6
+                    if matched:
+                        value *= 1 + 0.45 * matched
+                        if matched == len(requested_metrics):
+                            value *= 1.25
+                    else:
+                        # Incidental keyword matches in unrelated tables.
+                        value *= 0.3
+                if requested_units and piece.units:
+                    if requested_units & piece.units:
+                        value *= 1.15
+                    else:
+                        value *= 0.75
+                if requested_entities:
+                    haystack = normalized_tokens(
+                        piece.info.title + " " + piece.body[:600]
+                    )
+                    if any(
+                        phrase_in_tokens(haystack, entity)
+                        for entity in requested_entities
+                    ):
+                        value *= 1.12
                 if terms & {"overall", "tournament", "final", "standings"}:
                     heading_words = set(re.findall(r"\w+", piece.info.title.casefold()))
                     if (
@@ -320,14 +759,14 @@ class Snapshot:
         words = re.findall(r"\w+", query.casefold())[:128]
         terms = set(words)
         if words:
-            scored = self._scored(words, full_date(query))
+            scored = self._scored(words, full_date(query), query)
             selected = select_outline(scored)
-            if len(scored) > 6 and (
+            if scored and (
                 terms & {"and", "both", "versus", "compare", "each", "respectively"}
                 or "," in query
                 or len(re.findall(r"\b(?:19|20)\d{2}\b", query)) > 1
             ):
-                selected = cover_rows(scored, selected, terms)
+                selected = cover_rows(scored, selected, terms, query=query)
         else:
             selected = select_outline([(p, 0, set()) for p in self.pieces.values()])
         items = [outline_entry(piece, terms) for piece in selected]
@@ -365,36 +804,114 @@ def row_terms(text):
     }
 
 
-def cover_rows(scored, selected, terms):
-    """Keep complementary row labels even when repeated headings dominate ranking."""
-    wanted = row_terms(" ".join(terms))
-    years = {word for word in wanted if re.fullmatch(r"(?:19|20)\d{2}", word)}
-    wanted -= years
-    covered = set()
-    priority = []
-    for piece, score, _ in scored:
-        if (
-            score <= 0
-            or not piece.row_labels
-            or (years and piece.years and years.isdisjoint(piece.years))
-        ):
-            continue
-        hits = set()
-        for label in piece.row_labels:
-            hits.update(wanted & row_terms(label))
-        if hits - covered:
-            priority.append(piece)
-            covered.update(hits)
-        if len(priority) >= 8 or covered == wanted:
-            break
-    if len(priority) < 2 and all(
-        p.info.slice_id in {q.info.slice_id for q in selected} for p in priority
-    ):
+def metric_terms(text):
+    return {"inventory" if w == "inventories" else w for w in row_terms(text)}
+
+
+def cover_rows(scored, selected, terms, query=None):
+    """Cover complete requested metric phrases across requested reporting years."""
+    if query is None:
+        if isinstance(terms, (list, tuple)):
+            query_text = " ".join(terms)
+        else:
+            query_text = " ".join(sorted(terms))
+    else:
+        query_text = query
+    candidate_labels = [label for piece, _, _ in scored for label in piece.row_labels]
+    metrics = extract_requested_metrics(query_text, candidate_labels)
+    years = set(re.findall(r"\b(?:19|20)\d{2}\b", query_text))
+    if not years:
+        years = {word for word in terms if re.fullmatch(r"(?:19|20)\d{2}", word)}
+    if not metrics and not years:
         return selected
-    # Give each different requested metric a place near the top, without
-    # changing the best result or the IDs that /open resolves.
+    requested_statement = statement_types(query_text)
+    requested_units = unit_terms(query_text)
+
+    def evaluate(piece):
+        if not piece.row_labels:
+            return None
+        if years and piece.years and years.isdisjoint(piece.years):
+            return None
+        matched = [
+            index
+            for index, metric in enumerate(metrics)
+            if any(metric_matches_row(metric, label) for label in piece.row_labels)
+        ]
+        if not matched:
+            return None
+        periods = (years & piece.years) if years and piece.years else {None}
+        if not periods:
+            return None
+        coverage = {(index, year) for index in matched for year in periods}
+        statement_match = bool(
+            requested_statement
+            and piece.statement
+            and requested_statement & piece.statement
+        )
+        statement_conflict = bool(
+            requested_statement
+            and piece.statement
+            and not requested_statement & piece.statement
+        )
+        unit_match = bool(
+            requested_units and piece.units and requested_units & piece.units
+        )
+        return (
+            coverage,
+            statement_match,
+            statement_conflict,
+            unit_match,
+        )
+
+    candidates = []
+    for piece, score, _ in scored:
+        evaluated = evaluate(piece)
+        if evaluated is None:
+            continue
+        coverage, statement_match, statement_conflict, unit_match = evaluated
+        candidates.append(
+            (
+                piece,
+                score,
+                coverage,
+                statement_match,
+                statement_conflict,
+                unit_match,
+            )
+        )
+    covered = set()
+    if selected:
+        first_eval = evaluate(selected[0])
+        if first_eval and not first_eval[2]:
+            covered.update(first_eval[0])
+    priority = []
+
+    def gain(item):
+        piece, score, coverage, statement_match, conflict, unit_match = item
+        unseen = coverage - covered
+        return (
+            bool(unseen),
+            not conflict,
+            statement_match,
+            unit_match,
+            bool(years and piece.years),
+            len(unseen),
+            score,
+        )
+
+    while candidates and len(priority) < 8:
+        best = max(candidates, key=gain)
+        piece, _, coverage, _, _, _ = best
+        if not coverage - covered:
+            break
+        priority.append(piece)
+        covered.update(coverage)
+        covered.update((word, None) for word, _ in coverage)
+    if not priority:
+        return selected
+    first = [selected[0]] if selected else []
     unique = {}
-    for piece in [selected[0], *priority, *selected]:
+    for piece in [*first, *priority, *selected]:
         unique.setdefault(piece.info.slice_id, piece)
     return list(unique.values())[:20]
 
@@ -445,20 +962,22 @@ def outline_entry(piece, terms):
     if piece.summary and "total" not in title.casefold():
         title += " [Summary]"
     if terms and piece.row_labels:
-
-        def score(row):
-            hits = terms.intersection(re.findall(r"\w+", row.casefold()))
-            return sum(1 + len(word) for word in hits)
-
-        scores = [score(row) for row in piece.row_labels]
-        highest = max(scores)
-        if highest and (len(scores) == 1 or min(scores) < highest):
-            best = piece.row_labels[scores.index(highest)]
-            label = best
-            # A matched label is more useful than the generic range endpoints.
+        wanted = metric_terms(" ".join(terms))
+        matches = [(row, wanted & metric_terms(row)) for row in piece.row_labels]
+        matches.sort(key=lambda pair: sum(1 + len(w) for w in pair[1]), reverse=True)
+        if matches[0][1] and (len(matches) == 1 or matches[0][1] != matches[-1][1]):
             title = re.sub(r"(\[Part \d+/\d+\]) .*$", r"\1", title)
-            if label.casefold() in title.casefold():
-                label = ""
+            labels, seen = [], set()
+            for row, hits in matches:
+                if hits - seen and row.casefold() not in title.casefold():
+                    labels.append(row)
+                seen.update(hits)
+                if len(labels) == 2:
+                    break
+            label = " / ".join(labels)
+        years = sorted(piece.years & terms, reverse=True)
+        if years and not all(year in title for year in years):
+            label = (label + " " + "/".join(years[:2])).strip()
     suffix = " | " + label if label else ""
     room = 120 - len(suffix)
     if len(title) > room:
@@ -558,7 +1077,7 @@ def row_parts(row, budget):
 
 def expand_rowspans(rows):
     """Materialize carried cells before splitting, respecting tbody boundaries."""
-    from .tables import span
+    from .tables import cell_text, numeric_data, span
 
     remaining = 50000
     for _, group in groupby(rows, key=lambda row: id(row.parent)):
@@ -582,7 +1101,11 @@ def expand_rowspans(rows):
                     col += 1
                 placed[col] = cell
                 if height > 1:
-                    carried[col] = cell, index + height
+                    # Reserve every spanned column without repeating an observation.
+                    carry = cell
+                    if numeric_data(cell, cell_text(cell)):
+                        carry = Tag(name="td", attrs={"colspan": str(width)})
+                    carried[col] = carry, index + height
                 col += width
             clone = Tag(name="tr", attrs=dict(row.attrs))
             for pos, cell in sorted(placed.items()):
@@ -595,17 +1118,54 @@ def expand_rowspans(rows):
             yield clone
 
 
+DATE_BAND = re.compile(
+    r"(?:(?:as of|at|years? ended|fiscal years?)\s*)?"
+    r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+    r"(?:\s+\d{1,2})?[, ]*|(?:as of|years? ended|fiscal years?))",
+    re.I,
+)
+UNITS = re.compile(
+    r"\b(?:in|USD|EUR|GBP|INR|amounts? in)\s+(?:thousands|millions|billions)\b", re.I
+)
+
+
+def separate_tables(root):
+    # A layout wrapper is not a data grid. Leave its prose in document order.
+    for outer in root.find_all("table"):
+        inner = [t for t in outer.find_all("table") if t.find_parent("table") is outer]
+        if not inner:
+            continue
+        cells = [
+            c for c in outer.find_all(["td", "th"]) if c.find_parent("table") is outer
+        ]
+        if not any(
+            c.name == "th" or (not c.find("table") and re.search(r"\d", visible(c)))
+            for c in cells
+        ):
+            outer.name = "div"
+        else:
+            # Keep the outer grid intact, without serializing the inner data twice.
+            for child in reversed(inner):
+                outer.insert_after(child.extract())
+
+
 def column_headers(rows):
     explicit = [r for r in rows if r.find_parent("thead")]
-    if explicit:
-        return explicit
     headers = []
     for row in rows[:8]:
         cells = row.find_all(["td", "th"], recursive=False)
         labels = [clean(visible(c)) for c in cells if visible(c)]
         text = " ".join(labels)
         if (
-            not labels
+            row.find_parent("thead")
+            or not labels
+            or (
+                all(DATE_BAND.fullmatch(v) for v in labels)
+                and any(
+                    re.search(r"\b(?:19|20)\d{2}\b", visible(other))
+                    for other in rows[:8]
+                )
+            )
             or (cells and all(c.name == "th" for c in cells))
             or re.fullmatch(
                 r".{0,24}\bin (?:thousands|millions|billions)\b.{0,30}", text, re.I
@@ -627,21 +1187,36 @@ def column_headers(rows):
             headers.append(row)
         else:
             break
-    return headers
+    known = {id(h) for h in headers}
+    return headers + [r for r in explicit if id(r) not in known]
 
 
 def table_parts(table):
     # A detached fragment needs its own local targets for /open's note lookup.
-    previous = table.find_previous_sibling()
-    if previous and previous.name in ("p", "h1", "h2", "h3", "h4", "h5", "h6", "small"):
-        units = clean(visible(previous))
-        if len(units) <= 140 and re.search(
-            r"\b(?:in|USD|EUR|GBP|INR)\s+(?:thousands|millions|billions)\b", units, re.I
+    for previous in table.find_previous_siblings(limit=3):
+        if previous.name not in (
+            "p",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "small",
+            "div",
         ):
+            break
+        units = clean(visible(previous))
+        if len(units) > 140 or previous.find("table"):
+            break
+        if UNITS.search(units):
             if not table.caption:
                 table.insert(0, Tag(name="caption"))
             if units not in visible(table.caption):
                 table.caption.append(NavigableString(" " + units))
+            break
+        if previous.name.startswith("h") or (units and not DATE_BAND.fullmatch(units)):
+            break
     if len(visible(table)) <= LIMIT:
         yield table
         return
@@ -696,6 +1271,7 @@ def table_parts(table):
     base.append(Tag(name="tbody"))
     overhead = len(visible(base))
     part = deepcopy(base)
+    tbody = part.tbody
     size = overhead
     for row in (
         piece
@@ -703,11 +1279,12 @@ def table_parts(table):
         for piece in row_parts(original, LIMIT - overhead - 1)
     ):
         cost = len(visible(row)) + 1
-        if size + cost > LIMIT and part.tbody.contents:
+        if size + cost > LIMIT and tbody.contents:
             yield attach(part)
             part = deepcopy(base)
+            tbody = part.tbody
             size = overhead
-        part.tbody.append(deepcopy(row))
+        tbody.append(row)
         size += cost
     yield attach(part)
 
@@ -932,9 +1509,39 @@ def build(html, req, final_url, *, document=False, after_render=False):
         and (script.get("src") or script.get_text(strip=True))
         for script in scripts
     )
+    # Index uncommon attributes once instead of scanning every cell for
+    # each selector in large filings. Inspect gates before hiding content.
+    gates, hidden, styled, passwords, panels = [], [], [], [], []
+    gate_keys = {"data-login-required", "data-auth-required", "data-requires-login"}
+    for tag in root.find_all(True):
+        attrs = tag.attrs
+        if tag.name in {"head", "script", "style", "template", "noscript"}:
+            hidden.append(tag)
+        if not attrs:
+            continue
+        if any(attrs[k].casefold() == "true" for k in gate_keys.intersection(attrs)):
+            gates.append(tag)
+        elif (
+            attrs.get("data-access", "").casefold() in {"members", "authenticated"}
+            or attrs.get("data-auth", "").casefold() == "required"
+        ) and (attrs.get("data-reply-count") != "0" or clean(visible(tag))):
+            gates.append(tag)
+        if "hidden" in attrs or attrs.get("aria-hidden", "").casefold() == "true":
+            hidden.append(tag)
+        if "style" in attrs:
+            styled.append(tag)
+        if "data-reply-count" in attrs:
+            panels.append(tag)
+        if tag.name == "input":
+            kind = attrs.get("type", "").casefold()
+            if kind == "hidden":
+                hidden.append(tag)
+            elif kind == "password":
+                passwords.append(tag)
     # Ignore controls for optional actions such as posting or bookmarking.
     gated_container = any(
-        tag.name in {"main", "section", "article", "ol", "ul", "div", "aside", "body"}
+        tag.name
+        in {"main", "section", "article", "ol", "ul", "div", "aside", "body", "li", "p"}
         and not tag.find_parent(
             ["nav", "header", "footer", "form", "template", "script"]
         )
@@ -943,16 +1550,32 @@ def build(html, req, final_url, *, document=False, after_render=False):
             clean(visible(tag)),
             re.I,
         )
-        for tag in root.select(
-            '[data-login-required="true" i],[data-auth-required="true" i],[data-requires-login="true" i]'
-        )
+        for tag in gates
     )
-    for tag in root.select(
-        "head,script,style,template,noscript,[hidden],[aria-hidden=true i],input[type=hidden i]"
-    ):
+    if not document:
+        for tag in gates:
+            if tag.parent and tag.name in {
+                "section",
+                "main",
+                "article",
+                "div",
+                "aside",
+                "ol",
+                "ul",
+                "li",
+                "p",
+            }:
+                tag.clear()
+        for panel in panels:
+            if panel.parent and (
+                panel.get("data-auth", "").lower() == "required"
+                or panel.get("data-access", "").lower() in {"members", "authenticated"}
+            ):
+                panel.clear()
+    for tag in hidden:
         if tag.parent:
             tag.decompose()
-    for tag in root.select("[style]"):
+    for tag in styled:
         if tag.parent and re.search(
             r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|content-visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)",
             str(tag.get("style", "")),
@@ -962,28 +1585,58 @@ def build(html, req, final_url, *, document=False, after_render=False):
     preserve_labeled_times(root)
     strip_chrome(root)
     main = root.select_one("main,[role=main]") or root.find("article") or root
-    password = main.select_one('input[type="password" i]') is not None
+    password = any(
+        any(parent is main for parent in field.parents) for field in passwords
+    )
     main_text = clean(main.get_text(" ", strip=True))
     gate = LOGIN.search(main_text)
+    if not document and main.select_one(
+        'input[type="email" i],input[autocomplete="username" i]'
+    ):
+        heading = main.find(["h1", "h2"])
+        if (
+            heading
+            and re.fullmatch(
+                r"(?:sign[ -]?in|log[ -]?in|authenticate)(?: to continue)?[.!]?",
+                clean(visible(heading)),
+                re.I,
+            )
+            and not main.find(["article", "table"])
+            and len(main_text) < 350
+        ):
+            return Snapshot(
+                [],
+                {},
+                warnings + [Warning(code="login_required", detail="Sign-in required.")],
+            )
+    discussion = main_text if main is root else clean(root.get_text(" ", strip=True))
     locked_replies = re.search(
-        r"\b(?:sign|log) ?in to (?:view|read|see|access) (?:all |the )?\d+ replies\b",
-        main_text,
+        r"\b(?:replies|comments|answers|responses)\b(?: are| remain)?[ :.,-]*"
+        r"(?:(?:locked|hidden|restricted|private|members?[- ]only)[ .,:;-]*)?"
+        r"(?:please )?(?:sign[ -]?in|log[ -]?in|authenticate|register)"
+        r"(?: or (?:register|sign up))? to (?:read|view|see|unlock|access|reveal)\b"
+        r"|\b(?:sign[ -]?in|log[ -]?in|authenticate)(?: or (?:register|sign up))?"
+        r" to (?:read|view|see|unlock|access|reveal) (?:the |all |remaining |more |hidden |\d+ )*"
+        r"(?:replies|answers|responses|comments|rest of (?:the |this )?discussion)\b"
+        r"|\b(?:replies|answers|responses|comments) (?:are )?(?:hidden|restricted|visible|available)"
+        r" (?:only )?(?:to|for) (?:members|registered users|signed[ -]in users)(?: only)?\b",
+        discussion,
         re.I,
     )
-    for field in root.select('input[type="password" i]'):
+    for field in passwords:
         if field.parent:
             (field.find_parent("form") or field).decompose()
-    focus = clean(main.get_text(" ", strip=True))
+    focus = clean(main.get_text(" ", strip=True)) if password else main_text
     structured = main.find(["table", "figure", "svg", "canvas"])
     locked_replies = locked_replies or re.search(
         r"\b(?:sign|log)[ -]?in (?:is )?(?:required )?to (?:view|see|read|access|unlock) (?:the |all |remaining |full |other |hidden |\d+ )*(?:replies|answers|responses|comments|rest of (?:this|the) (?:thread|article))\b",
-        clean(root.get_text(" ", strip=True)),
+        discussion,
         re.I,
     )
     locked_replies = locked_replies or re.search(
         r"\b(?:replies|answers|comments|responses)\b(?:[.:! -]*|[^.!?]{1,65})\b(?:members? only|hidden until you (?:sign|log)[ -]?in|(?:log[ -]?in|sign[ -]?in|authentication) (?:is )?required(?! (?:to|for) (?:post|add|writ|repl))|only (?:visible|available) to (?:registered|signed[ -]in|logged[ -]in) (?:users|members))\b"
         r"|\b(?:must be|need to be) (?:logged|signed)[ -]?in to (?:read|view|see|access) (?:the |all |\d+ )*(?:replies|comments|answers|responses)\b",
-        clean(root.get_text(" ", strip=True)),
+        discussion,
         re.I,
     )
     locked_replies = (
@@ -992,10 +1645,28 @@ def build(html, req, final_url, *, document=False, after_render=False):
         or re.search(
             r"\b(?:only (?:registered|logged[ -]in|signed[ -]in) (?:members|users) (?:may|can) (?:see|view|read|access)|(?:please )?(?:log[ -]?in|sign[ -]?in|authenticate) (?:or register )?to (?:reveal|show|display|read|view|access)) (?:these |the |all |remaining |\d+ )*(?:posts|replies|comments|answers|responses|discussion)\b"
             r"|\b(?:[1-9]\d* (?:replies|answers|comments|responses))\s*[-:., ]*(?:please )?(?:sign[ -]?in|log[ -]?in) to (?:continue|read more|view them|see them)\b",
-            clean(root.get_text(" ", strip=True)),
+            discussion,
             re.I,
         )
     )
+    locked_replies = locked_replies or re.search(
+        r"\b(?:replies|answers|comments|responses)\b[^!?]{0,60}?\b(?:sign[ -]?in|log[ -]?in|register)"
+        r" (?:before you can|to) (?:read|see|view|unlock|access) (?:them|the rest|these|replies|answers|comments)\b"
+        r"|\b(?:sign[ -]?in|log[ -]?in) before you can (?:read|view|see) (?:the |all |\d+ )*(?:replies|answers|comments)\b",
+        discussion,
+        re.I,
+    )
+    if not document and not locked_replies:
+        for panel in panels:
+            if not panel.parent:
+                continue
+            count = panel.get("data-reply-count", "").strip()
+            if re.fullmatch(r"0*[1-9]\d*", count) and (
+                panel.get("data-auth", "").lower() == "required"
+                or panel.get("data-access", "").lower() in {"members", "authenticated"}
+            ):
+                locked_replies = True
+                break
     if not document and locked_replies:
         warnings.append(
             Warning(
@@ -1041,12 +1712,19 @@ def build(html, req, final_url, *, document=False, after_render=False):
     # A heading and login link can be the entire server-rendered page.
     # Evaluate the rendered DOM even if JavaScript removed its own script tags.
     placeholder = re.fullmatch(r"(?:loading[\s.\u2026]*)?", focus, re.I)
-    empty_mount = main.select_one("#app:empty,#root:empty") and not main.find(
-        ["p", "article"]
+    empty_mount = (
+        not structured
+        and main.select_one("#app:empty,#root:empty")
+        and not main.find(["p", "article"])
     )
-    pending = main.select_one('[aria-busy="true"],#app:empty,#root:empty') is not None
-    sparse = not structured and (
-        len(focus) < 120 or placeholder or empty_mount or pending
+    pending = bool(
+        (scripts or after_render)
+        and main.select_one(
+            '[aria-busy="true"],#app:empty,#root:empty,#__next:empty,.replies:empty,.comments:empty,.discussion:empty,[data-reply-count]:empty:not([data-reply-count="0"])'
+        )
+    )
+    sparse = pending or (
+        not structured and (len(focus) < 120 or placeholder or empty_mount)
     )
     if (
         not after_render
@@ -1062,7 +1740,10 @@ def build(html, req, final_url, *, document=False, after_render=False):
             code.append(NavigableString(source))
     # Keep inline emphasis and links with their paragraph when packing sections.
     for br in root.find_all("br"):
-        br.replace_with(NavigableString("\n"))
+        br.replace_with(NavigableString(" " if br.find_parent("blockquote") else "\n"))
+    for link in root.find_all("a", href=re.compile("^#")):
+        if link.find_parent("td") and re.fullmatch(r"[*†‡]+", visible(link)):
+            link.insert_before(NavigableString(" "))
     for paragraph in root.find_all(["p", "blockquote", "li"]):
         if paragraph.find(["p", "ol", "ul", "pre", "blockquote", "div"]):
             continue
@@ -1072,12 +1753,13 @@ def build(html, req, final_url, *, document=False, after_render=False):
             and not paragraph.select_one(
                 "table,figure,svg,canvas,img,[data-chart],h1,h2,h3,h4,h5,h6"
             )
-            and paragraph.find(True)
+            and (paragraph.find(True) or len(paragraph.contents) > 1)
         ):
             source = paragraph.get_text()
             paragraph.clear()
             paragraph.append(NavigableString(source))
     statuses = {}
+    separate_tables(root)
     stream = list(
         normalize(root, statuses if soup.find(attrs={"data-status": True}) else None)
     )
@@ -1327,6 +2009,43 @@ def build(html, req, final_url, *, document=False, after_render=False):
     return snapshot
 
 
+def pdf_blocks(lines):
+    """Only infer a grid from consecutive, aligned rows with explicit years."""
+    from html import escape
+
+    amount = re.compile(r"[$€£]?\s*[-(]?\d[\d,]*(?:\.\d+)?[)%]?|[-–—]")
+    year = re.compile(r"(?:19|20)\d{2}")
+    index = 0
+    while index < len(lines):
+        header = re.split(r"\s{2,}", lines[index].strip())
+        if year.fullmatch(header[0]):
+            header.insert(0, "")
+        rows = []
+        if 3 <= len(header) <= 7 and all(year.fullmatch(v) for v in header[1:]):
+            for j in range(index + 1, len(lines)):
+                cells = re.split(r"\s{2,}", lines[j].strip())
+                if (
+                    len(cells) != len(header)
+                    or not re.search(r"[^\W\d_]", cells[0])
+                    or not all(amount.fullmatch(v) for v in cells[1:])
+                ):
+                    break
+                rows.append(cells)
+        if len(rows) < 2:
+            yield "<p>" + escape(lines[index]) + "</p>"
+            index += 1
+            continue
+        yield (
+            "<table><thead><tr>"
+            + "".join("<th>" + escape(v) + "</th>" for v in header)
+            + "</tr></thead><tbody>"
+        )
+        for row in rows:
+            yield "<tr>" + "".join("<td>" + escape(v) + "</td>" for v in row) + "</tr>"
+        yield "</tbody></table>"
+        index += len(rows) + 1
+
+
 def parse_page(page, req):
     from html import escape
 
@@ -1342,7 +2061,11 @@ def parse_page(page, req):
                 check=True,
             )
             result = json.loads(child.stdout)
+        except subprocess.TimeoutExpired:
+            error_category("pdf_timeout")
+            raise Failure("unsupported") from None
         except (subprocess.SubprocessError, ValueError, OSError):
+            error_category("pdf_parse")
             raise Failure("unsupported") from None
         if result.get("locked"):
             raise Failure("blocked")
@@ -1350,7 +2073,7 @@ def parse_page(page, req):
         for number, text in result["pages"]:
             lines = [line.rstrip() for line in text.splitlines() if line.strip()]
             blocks.append(f"<h1>Page {number}</h1>")
-            blocks.extend("<p>" + escape(line) + "</p>" for line in lines)
+            blocks.extend(pdf_blocks(lines))
         snap = build("".join(blocks), req, page.url, document=True)
         if result["partial"]:
             snap.warnings.append(
@@ -1404,6 +2127,7 @@ def parse_revalidated(page, req):
     with _cache_lock:
         if key in _parsed:
             _parsed.move_to_end(key)
+            mark(cache_hit=True)
             return _parsed[key][0]
     snap = parse_page(page, req)
     if (
@@ -1412,7 +2136,7 @@ def parse_revalidated(page, req):
         and not any(w.code == "login_required" for w in snap.warnings)
     ):
         with _cache_lock:
-            _parsed[key] = (snap, len(page.body))
+            _parsed[key] = (snap, len(page.body), page.fresh_until)
             while (
                 len(_parsed) > 8
                 or sum(v[1] for v in _parsed.values()) > 24 * 1024 * 1024
@@ -1421,10 +2145,74 @@ def parse_revalidated(page, req):
     return snap
 
 
+async def fetch_page(access, url):
+    """Retry one transient GET, never the sign-in POST or a policy denial."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        return await access.get(url)
+    except RetryLater as exc:
+        if loop.time() - started > 9:
+            raise
+        await asyncio.sleep(exc.delay)
+        return await access.get(url)
+    except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError):
+        if loop.time() - started > 9:
+            raise
+    except socket.gaierror as exc:
+        if exc.errno != socket.EAI_AGAIN or loop.time() - started > 9:
+            raise
+    except httpx.ConnectError as exc:
+        if "CERTIFICATE_VERIFY_FAILED" in str(exc) or loop.time() - started > 9:
+            raise
+    await asyncio.sleep(0.15)
+    return await access.get(url)
+
+
+def record_snapshot(snap):
+    extracted(len(snap.pieces))
+    mark(
+        table_count=sum(p.info.kind == "table" for p in snap.pieces.values()),
+        detected_year_count=len(
+            {year for p in snap.pieces.values() for year in p.years}
+        ),
+    )
+    return snap
+
+
+async def timed_stage(stage, operation, *args, **kwargs):
+    start = time.perf_counter()
+    mark(parse_stage=stage)
+    try:
+        return await operation(*args, **kwargs)
+    except Failure:
+        raise
+    except asyncio.CancelledError:
+        error_category(stage + "_timeout", only_if_unset=True)
+        raise
+    except Exception:
+        error_category(stage + "_failed", only_if_unset=True)
+        raise
+    finally:
+        add_ms(stage + "_ms", time.perf_counter() - start)
+
+
 async def load_snapshot(req):
+    loop = asyncio.get_running_loop()
+    render_deadline = loop.time() + 17
     access = Access(req.url, req.account)
+    if getattr(req, "slice_id", None) and access.anonymous:
+        with _cache_lock:
+            for key, (cached, size, expiry) in reversed(_parsed.items()):
+                if (
+                    key[0] == req.url
+                    and expiry > time.monotonic()
+                    and req.slice_id in cached.pieces
+                ):
+                    mark(cache_hit=True, document_bytes=size, parse_stage="snapshot")
+                    return record_snapshot(cached)
     for attempt in range(2):
-        page = await access.get(req.url)
+        page = await fetch_page(access, req.url)
         if page.status in (401, 403):
             if attempt == 0 and await access.login():
                 continue
@@ -1434,18 +2222,47 @@ async def load_snapshot(req):
             return Snapshot(
                 [], {}, [Warning(code="login_required", detail="Sign-in required.")]
             )
-        snap = await asyncio.to_thread(parse_revalidated, page, req)
+        mime = page.mime.partition(";")[0].strip().lower()
+        mark(
+            document_bytes=len(page.body),
+            source_format=mime
+            if mime
+            in {
+                "text/html",
+                "application/xhtml+xml",
+                "text/plain",
+                "text/markdown",
+                "application/pdf",
+                "application/json",
+            }
+            else "other",
+        )
+        snap = await timed_stage(
+            "parse", asyncio.to_thread, parse_revalidated, page, req
+        )
         if snap is None:
-            static = await asyncio.to_thread(
-                build, page.text(), req, page.url, after_render=True
+            static = await timed_stage(
+                "parse",
+                asyncio.to_thread,
+                build,
+                page.text(),
+                req,
+                page.url,
+                after_render=True,
             )
             try:
                 # Reserve time for a usable fallback inside the route deadline.
-                async with asyncio.timeout(10):
-                    html = await render(page, access)
+                async with asyncio.timeout_at(min(loop.time() + 10, render_deadline)):
+                    html = await timed_stage("render", render, page, access)
                 if html:
-                    snap = await asyncio.to_thread(
-                        build, html, req, page.url, after_render=True
+                    snap = await timed_stage(
+                        "parse",
+                        asyncio.to_thread,
+                        build,
+                        html,
+                        req,
+                        page.url,
+                        after_render=True,
                     )
             except Exception:
                 snap = None
@@ -1482,9 +2299,9 @@ async def load_snapshot(req):
             and await access.login()
         ):
             continue
-        extracted(len(snap.pieces))
-        return snap
+        return record_snapshot(snap)
 
 
 async def inspect_page(req):
-    return (await load_snapshot(req)).preview(req.query)
+    snap = await load_snapshot(req)
+    return await timed_stage("ranking", asyncio.to_thread, snap.preview, req.query)

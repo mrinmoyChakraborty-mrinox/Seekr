@@ -7,12 +7,13 @@ import ipaddress
 import os
 import re
 import socket
+import time
 from dataclasses import dataclass
 from urllib.parse import urljoin
 
 import httpx
 
-from .diagnostics import source_status
+from .diagnostics import add_ms, error_category, mark, source_status
 from .schemas import Account, Failure, web_url
 
 # Optional public project URL or operator email, never benchmark credentials.
@@ -23,6 +24,7 @@ if _contact and _contact.isascii() and _contact.isprintable():
 
 MAX_BYTES = 24 * 1024 * 1024
 SITE = re.compile(r"[a-z0-9-]+-[a-z0-9-]+\.sites\.hack\.produck\.dev")
+DNS_TIMEOUT = 4.0
 
 
 def parse(raw):
@@ -40,11 +42,24 @@ def origin(url):
 
 
 async def resolve(url):
-    records = await asyncio.get_running_loop().getaddrinfo(
-        url.raw_host.decode(),
-        url.port or (443 if url.scheme == "https" else 80),
-        type=socket.SOCK_STREAM,
-    )
+    started = time.perf_counter()
+    try:
+        records = await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo(
+                url.raw_host.decode(),
+                url.port or (443 if url.scheme == "https" else 80),
+                type=socket.SOCK_STREAM,
+            ),
+            timeout=DNS_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        error_category("dns_timeout")
+        raise httpx.ConnectTimeout("DNS resolution timed out") from None
+    except socket.gaierror:
+        error_category("dns")
+        raise
+    finally:
+        add_ms("dns_ms", time.perf_counter() - started)
     addresses = [ipaddress.ip_address(row[4][0]) for row in records]
     for ip in addresses:
         if (
@@ -63,8 +78,10 @@ async def resolve(url):
                 )
             )
         ):
+            error_category("blocked_address")
             raise Failure("blocked")
     if not addresses:
+        error_category("dns_empty")
         raise Failure("internal")
     return str(min(addresses, key=lambda ip: ip.version))
 
@@ -77,6 +94,7 @@ class Page:
     status: int = 200
 
     reusable: bool = False
+    fresh_until: float = 0.0
 
     def text(self):
         encoding = httpx.Response(200, headers={"content-type": self.mime}).encoding
@@ -113,6 +131,14 @@ def update_validator(key, page, headers):
             _validators.popitem(last=False)
 
 
+class RetryLater(Failure):
+    """Only a short, explicit server delay can fit inside the route budget."""
+
+    def __init__(self, delay):
+        super().__init__("internal")
+        self.delay = delay
+
+
 class Access:
     def __init__(self, raw: str, account: Account | None):
         self.start = parse(raw)
@@ -125,12 +151,14 @@ class Access:
                 if "=" in account.cookie:
                     self.cookie = account.cookie
 
-    async def get(self, raw, *, resource=False, form=None):
+    async def get(self, raw, *, resource=False, form=None, timeout=6):
         url = parse(raw)
         public = self.anonymous and form is None and not resource
+        request_timeout = max(0.5, min(float(timeout or 6), 6.0))
         for _ in range(6):
             same = origin(url) == origin(self.start)
             if not same and (resource or self.account or form is not None):
+                error_category("cross_origin")
                 raise Failure("blocked")
             address = await resolve(url)
             # A fresh pool per hop prevents cross-host TLS connection reuse.
@@ -147,78 +175,123 @@ class Access:
                 cached = _validators.get(key) if public else None
             if cached:
                 headers.update(cached[1])
-            async with httpx.AsyncClient(timeout=6, trust_env=False) as client:
-                async with client.stream(
-                    "POST" if form else "GET",
-                    url.copy_with(host=address),
-                    headers=headers,
-                    data=form,
-                    extensions={"sni_hostname": url.raw_host.decode()},
-                ) as response:
-                    status = response.status_code
-                    source_status(status)
-                    private = (
-                        "set-cookie" in response.headers
-                        or response.headers.get("vary") == "*"
-                        or re.search(
-                            r"no-store|private",
-                            response.headers.get("cache-control", ""),
-                            re.I,
+            hop_started = time.perf_counter()
+            try:
+                async with httpx.AsyncClient(
+                    timeout=request_timeout, trust_env=False
+                ) as client:
+                    async with client.stream(
+                        "POST" if form else "GET",
+                        url.copy_with(host=address),
+                        headers=headers,
+                        data=form,
+                        extensions={"sni_hostname": url.raw_host.decode()},
+                    ) as response:
+                        status = response.status_code
+                        source_status(status)
+                        private = (
+                            "set-cookie" in response.headers
+                            or response.headers.get("vary") == "*"
+                            or re.search(
+                                r"no-store|private",
+                                response.headers.get("cache-control", ""),
+                                re.I,
+                            )
                         )
-                    )
-                    if public and private:
-                        with _validator_lock:
-                            _validators.pop(key, None)
-                    if status == 304 and cached:
-                        if private:
-                            return Page(key, cached[0].body, cached[0].mime)
-                        return cached[0]
-                    if form and response.cookies:
-                        self.cookie = "; ".join(
-                            f"{c.name}={c.value}" for c in response.cookies.jar
-                        )
-                    if response.is_redirect:
-                        location = response.headers.get("location")
-                        if not location or (form and status in (307, 308)):
-                            raise Failure("blocked")
-                        url = parse(urljoin(str(url), location))
-                        form = None
-                        continue
-                    if status in (404, 410):
-                        raise Failure("not_found")
-                    if status in (401, 403):
-                        return Page(str(url), b"", "", status)
-                    if not response.is_success:
-                        raise Failure("internal")
-                    if (
-                        response.headers.get("content-encoding", "identity").lower()
-                        != "identity"
-                    ):
-                        raise Failure("unsupported")
-                    reusable = bool(public and status == 200 and not private)
-                    data = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        if len(data) + len(chunk) > MAX_BYTES:
+                        if public and private:
+                            with _validator_lock:
+                                _validators.pop(key, None)
+                        if status == 304 and cached:
+                            if private:
+                                return Page(key, cached[0].body, cached[0].mime)
+                            return cached[0]
+                        if form and response.cookies:
+                            self.cookie = "; ".join(
+                                f"{c.name}={c.value}" for c in response.cookies.jar
+                            )
+                        if response.is_redirect:
+                            location = response.headers.get("location")
+                            if not location or (form and status in (307, 308)):
+                                error_category("redirect")
+                                raise Failure("blocked")
+                            url = parse(urljoin(str(url), location))
+                            form = None
+                            continue
+                        if status in (404, 410):
+                            raise Failure("not_found")
+                        if status in (401, 403):
+                            return Page(str(url), b"", "", status)
+                        if status in (429, 503) and not form:
+                            delay = response.headers.get("retry-after", "").strip()
+                            if delay in {"0", "1", "2"}:
+                                raise RetryLater(int(delay))
+                            error_category("rate_limited")
+                        if not response.is_success:
+                            raise Failure("internal")
+                        if (
+                            response.headers.get("content-encoding", "identity").lower()
+                            != "identity"
+                        ):
+                            error_category("unsupported_encoding")
                             raise Failure("unsupported")
-                        data.extend(chunk)
-                    page = Page(
-                        str(url),
-                        bytes(data),
-                        response.headers.get("content-type", "text/html"),
-                        status,
-                        reusable,
-                    )
-                    if public:
-                        update_validator(key, page, response.headers)
-                    return page
+                        reusable = bool(public and status == 200 and not private)
+                        data = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            if len(data) + len(chunk) > MAX_BYTES:
+                                error_category("oversized_document")
+                                raise Failure("unsupported")
+                            data.extend(chunk)
+                        policy = response.headers.get("cache-control", "").lower()
+                        lifetime = re.search(
+                            r"(?:^|,)\s*max-age=(\d{1,9})(?:\s*,|$)", policy
+                        )
+                        age = response.headers.get("age", "0")
+                        expires = 0.0
+                        if (
+                            reusable
+                            and lifetime
+                            and "no-cache" not in policy
+                            and "vary" not in response.headers
+                            and re.fullmatch(r"[0-9]{1,9}", age)
+                        ):
+                            expires = time.monotonic() + min(
+                                45, max(0, int(lifetime[1]) - int(age))
+                            )
+                        page = Page(
+                            str(url),
+                            bytes(data),
+                            response.headers.get("content-type", "text/html"),
+                            status,
+                            reusable,
+                            expires,
+                        )
+                        if public:
+                            update_validator(key, page, response.headers)
+                        return page
+            except httpx.TimeoutException:
+                error_category("timeout")
+                raise
+            except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError):
+                error_category("fetch")
+                raise
+            finally:
+                add_ms("fetch_ms", time.perf_counter() - hop_started)
         raise Failure("blocked")
 
     async def login(self):
         if not self.account:
             return False
         account = self.account
-        response = await self.get(
-            account.login_url,
-            form={"username": account.username, "password": account.password},
-        )
-        return response.status < 400 and bool(self.cookie)
+        mark(login_attempted=True)
+        try:
+            response = await self.get(
+                account.login_url,
+                form={"username": account.username, "password": account.password},
+                timeout=5,
+            )
+        except Exception:
+            error_category("login")
+            raise
+        ok = response.status < 400 and bool(self.cookie)
+        mark(login_succeeded=bool(ok))
+        return ok
