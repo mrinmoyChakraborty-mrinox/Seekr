@@ -15,6 +15,30 @@ BASE = dict(url=URL, contract="agent-search/1")
 REQ = InspectRequest(**BASE, query="assets")
 
 
+def test_merge_preserves_publication_and_status(monkeypatch):
+    html = (
+        '<meta property="article:published_time" content="2025-01-01">'
+        '<section data-status="archived"><h2>Prior terms</h2><p>Old rate 5</p></section>'
+        '<h2>Current terms</h2><p>New rate 10</p>'
+    )
+    monkeypatch.setattr(
+        Access, "get", AsyncMock(return_value=Page(URL, html.encode(), "text/html"))
+    )
+    with TestClient(app) as client:
+        reply = client.post("/inspect", json=dict(BASE, query="Old rate")).json()
+        prior = next(p for p in reply["outline"] if "Prior terms" in p["title"])
+        current = next(p for p in reply["outline"] if "Current terms" in p["title"])
+        assert "archived" in prior["title"].lower()
+        assert "archived" not in current["title"].lower()
+        opened = client.post(
+            "/open", json=dict(BASE, slice_id=prior["slice_id"])
+        ).json()
+        assert opened["date"] == "2025-01-01"
+        assert "Old rate 5" in opened["content"]
+        assert "New rate 10" not in opened["content"]
+        assert any(w["code"] == "outdated" for w in opened["warnings"])
+
+
 def pdf():
     writer = PdfWriter()
     for value in ("Unrelated text", "Total assets    4,730"):

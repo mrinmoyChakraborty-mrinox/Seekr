@@ -833,13 +833,11 @@ def build(html, req, final_url, *, document=False, after_render=False):
             and paragraph.find(True)
         ):
             paragraph.replace_with(NavigableString(paragraph.get_text()))
-    stream = list(normalize(root))
-    snapshot = Snapshot(stream, {}, warnings, published_on)
     statuses = {}
     stream = list(
         normalize(root, statuses if soup.find(attrs={"data-status": True}) else None)
     )
-    snapshot = Snapshot(stream, {}, warnings)
+    snapshot = Snapshot(stream, {}, warnings, published_on=published_on)
     scope = (
         hmac.digest(_KEY, req.account.model_dump_json().encode(), "sha256").hex()
         if req.account
