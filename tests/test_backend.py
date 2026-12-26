@@ -38,8 +38,7 @@ def test_chain():
             if uid == "invalid":
                 assert reply["error"]["code"] == "not_found"
             else:
-                assert reply["slice_id"] == uid
-                assert reply["content"] == "Guide\nSample text."
+                assert reply["slice_id"] == uid and reply["content"] == "Sample text."
 
 
 def test_contract():

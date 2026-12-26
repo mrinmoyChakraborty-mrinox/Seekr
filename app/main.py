@@ -4,7 +4,6 @@ from typing import Awaitable, Callable
 from fastapi import FastAPI, Response
 from fastapi.exceptions import RequestValidationError
 
-from .evidence import open_page as open_handler
 from .outline import inspect_page as inspect_handler
 from .schemas import (
     ErrorResponse,
@@ -35,7 +34,7 @@ def error(code):
 
 def create_app(
     find: Find | None = None,
-    open_slice: Open | None = open_handler,
+    open_slice: Open | None = None,
     inspect_page: Inspect | None = inspect_handler,
 ):
     api = FastAPI(redirect_slashes=False, title="ContextLens")
