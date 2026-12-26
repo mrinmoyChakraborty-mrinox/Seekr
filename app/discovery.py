@@ -22,7 +22,7 @@ from dotenv import dotenv_values
 from .access import SITE, Access, origin, parse
 from .ranking import (ANNUAL, DOCS, FINANCIAL, ROLE_TERMS, encode, evidence_needs,
                       history_intent, identity, legal_request, listing, normalize,
-                      publication, rank, role_terms, software_release, words)
+                      publication, question_parts, rank, role_terms, software_release, words)
 from .schemas import Failure, FindRequest, FindResponse
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -540,10 +540,16 @@ def linked_name(results, query=""):
         ]
     candidates = set()
     for row in results:
-        if listing(identity(row.url)):
+        if isinstance(row, dict):
+            key = identity(row.get("url"))
+            fields = (row.get("content") or row.get("snippet") or row.get("description"), row.get("title"))
+        else:
+            key = identity(row.url)
+            fields = (row.why, getattr(row, "title", ""))
+        if not key or listing(key):
             continue
-        for text in (row.why, getattr(row, "title", "")):
-            text = normalize(text)
+        for text in fields:
+            text = normalize(text or "")
             for pattern in patterns:
                 for match in pattern.finditer(text):
                     if re.search(r"\b(?:not|never)\s+$", text[:match.start()], re.I):
@@ -752,6 +758,11 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
         raise Failure("blocked")
     enabled = os.getenv("FIND_REWRITE", "1").strip().lower() not in {"0", "false", "off", "no"}
     first_query, followup = focused_searches(query) if enabled else (query, None)
+    multi = enabled and not (req.role or legal_request(query) or software_release(query)
+                             or ANNUAL.search(query.casefold()))
+    parts = question_parts(query) if multi else ()
+    if parts:
+        first_query, followup = parts
     depth = search_depth(query, days)
     rows, retried = await initial_search(first_query, depth, deadline)
     trace = {}
@@ -760,7 +771,17 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
         diagnostic["scores"] = [dict(url=row["url"], **trace[i]) for i, row in enumerate(candidates)]
         diagnostic["primary"] = primary
         diagnostic["first"] = [r.get("url") for r in rows if isinstance(r, dict)]
-    if primary and followup and not followup.endswith("official stable release announcements"):
+    person = None
+    if (multi and not parts and not retried and followup and followup.endswith(" biography date of birth")
+            and any(re.search(pattern, query, re.I) for pattern in PERSON_LINKS)):
+        # Search the complete first-pass snippets before ranking truncates evidence.
+        person = linked_name(candidates, query)
+        if not person:
+            if diagnostic is not None:
+                diagnostic["decision"] = "no confident linked name"
+            return first
+        followup = f'"{person}" biography date of birth'
+    if not (parts or person) and primary and followup and not followup.endswith("official stable release announcements"):
         # A direct answer to both parts makes another call unnecessary.
         evidence = " ".join(r.title + " " + r.why for r in first.results).casefold()
         if "biography" in followup:
@@ -777,7 +798,7 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
     ))
     if role_satisfied:
         followup = None
-    elif enabled and not retried and not legal_request(query):
+    elif enabled and not retried and not legal_request(query) and not (parts or person):
         needs_name = followup and followup.endswith(" biography date of birth")
         followup = complementary_search(query, req.role, followup, first.results)
         if needs_name and not followup:
@@ -811,7 +832,7 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
             if not additions:
                 return first
             if followup and "biography" in followup:
-                name = linked_name(first.results, query)
+                name = person or linked_name(first.results, query)
                 additions = [dict(row, _linked_name=name) for row in additions]
             combined = candidates + additions
             merged = await asyncio.to_thread(ranked_response, combined, query, req.role, days, trace=trace, public=True)
