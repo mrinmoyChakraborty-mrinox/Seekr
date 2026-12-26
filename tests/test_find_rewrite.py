@@ -71,7 +71,7 @@ def test_first_survives_failure(second):
 
 
 def test_no_time_left():
-    with patch.object(d, "monotonic", side_effect=[0, 17]), patch.object(
+    with patch.object(d, "monotonic", side_effect=[0, 0, 17]), patch.object(
         d, "tavily_request", return_value=reply([BLOG])
     ) as provider:
         assert run().results[0].title == QUERY

@@ -5,9 +5,10 @@ import json
 import os
 import re
 from collections import Counter
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 from urllib.parse import unquote, urljoin
 
 import httpx
@@ -28,13 +29,14 @@ def count(**values):
         usage.update(values)
 
 
-def tavily_request(*, timeout=15, **payload):
+def tavily_request(*, timeout=7, **payload):
     key = os.getenv("TAVILY_API_KEY") or dotenv_values(
         ENV_FILE, encoding="utf-8-sig", interpolate=False
     ).get("TAVILY_API_KEY")
     if not key:
         raise Failure("internal")
-    with httpx.Client(trust_env=False, timeout=timeout, follow_redirects=False) as client:
+    limits = httpx.Timeout(timeout, connect=min(3, timeout), pool=min(1, timeout))
+    with httpx.Client(trust_env=False, timeout=limits, follow_redirects=False) as client:
         response = client.post(
             "https://api.tavily.com/search",
             headers={"Authorization": f"Bearer {key}"},
@@ -240,6 +242,47 @@ def first_pass(rows, query, role, days, trace=None):
     return candidates, FindResponse(results=results), min(qualifying, default=None)
 
 
+def retry_delay(exc):
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException, httpx.NetworkError,
+                        httpx.RemoteProtocolError)):
+        return 0.25
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return None
+    response = exc.response
+    if response.status_code not in {408, 429, 500, 502, 503, 504}:
+        return None
+    header = response.headers.get("Retry-After", "").strip()
+    if header:
+        try:
+            if header.isascii() and header.isdecimal():
+                return float(header)
+            return max(0, parsedate_to_datetime(header).timestamp() - time())
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    return 1.0 if response.status_code == 429 else 0.25
+
+
+async def initial_search(query, depth, deadline):
+    # HTTPX timeouts apply per I/O phase. Also bound total wall-clock time.
+    for attempt in range(2):
+        try:
+            remaining = deadline - monotonic()
+            if remaining < 1:
+                raise Failure("internal")
+            if attempt:
+                count(retry_requests=1)
+            async with asyncio.timeout(min(8, remaining)):
+                rows = await asyncio.to_thread(public_search, query, depth)
+            return rows, bool(attempt)
+        except Failure:
+            raise
+        except Exception as exc:
+            delay = retry_delay(exc)
+            if attempt or delay is None or deadline - monotonic() < delay + 1:
+                raise Failure("internal") from None
+            await asyncio.sleep(delay)
+
+
 async def find(req: FindRequest, *, diagnostic=None) -> FindResponse:
     deadline = monotonic() + 18
     # Collapse spacing outside exact phrases without normalizing identifiers.
@@ -254,7 +297,7 @@ async def find(req: FindRequest, *, diagnostic=None) -> FindResponse:
     if req.account is not None:
         raise Failure("blocked")
     depth = "advanced" if days or len(query.split()) >= 9 or '"' in query else "basic"
-    rows = await asyncio.to_thread(public_search, query, depth)
+    rows, retried = await initial_search(query, depth, deadline)
     trace = {} if diagnostic is not None else None
     candidates, first, primary = await asyncio.to_thread(first_pass, rows, query, req.role, days, trace)
     enabled = os.getenv("FIND_REWRITE", "1").strip().lower() not in {"0", "false", "off", "no"}
@@ -262,7 +305,8 @@ async def find(req: FindRequest, *, diagnostic=None) -> FindResponse:
         diagnostic["scores"] = [dict(url=row["url"], **trace[i]) for i, row in enumerate(candidates)]
         diagnostic["primary"] = primary
         diagnostic["first"] = [r.get("url") for r in rows if isinstance(r, dict)]
-    skip = ("disabled" if not enabled else "primary found" if primary else
+    # C09 and C12 share a single extra provider call per request.
+    skip = ("retry used" if retried else "disabled" if not enabled else "primary found" if primary else
             "insufficient time" if deadline - monotonic() < 2 else None)
     if skip:
         if diagnostic is not None:
