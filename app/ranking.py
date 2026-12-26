@@ -7,10 +7,29 @@ from datetime import date
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit, parse_qsl
 
-DEFAULTS = dict(provider=.15, coverage=.32, exact=.10, role=.12, primary=.20,
-                copied=-.22, stale=-.45, recent=.035, version=.50, mismatch=-.65,
-                independent_evidence=.15, authority=.38, documentation=.14, preview=-.65, prerelease=-.85, legacy=-.85, document=.20,
-                wrong_document=-.85, period=.38, wrong_period=-.80, stuffing=-.28)
+DEFAULTS = dict(
+    provider=0.15,
+    coverage=0.32,
+    exact=0.10,
+    role=0.12,
+    primary=0.20,
+    copied=-0.22,
+    stale=-0.45,
+    recent=0.035,
+    version=0.50,
+    mismatch=-0.65,
+    independent_evidence=0.15,
+    authority=0.38,
+    documentation=0.14,
+    preview=-0.65,
+    prerelease=-0.85,
+    legacy=-0.85,
+    document=0.20,
+    wrong_document=-0.85,
+    period=0.38,
+    wrong_period=-0.80,
+    stuffing=-0.28,
+)
 ROLES = {
     "finance": "pricing cost fees billing budget",
     "engineering": "api sdk implementation runtime latency",
@@ -53,10 +72,17 @@ def identity(url):
         return None
     try:
         u = urlsplit(url)
-        if u.scheme not in ("http", "https") or not u.hostname or u.username is not None:
+        if (
+            u.scheme not in ("http", "https")
+            or not u.hostname
+            or u.username is not None
+        ):
             return None
-        params = tuple((k,v) for k,v in parse_qsl(u.query, keep_blank_values=True)
-                       if not k.lower().startswith("utm_") and k not in ("fbclid","gclid"))
+        params = tuple(
+            (k, v)
+            for k, v in parse_qsl(u.query, keep_blank_values=True)
+            if not k.lower().startswith("utm_") and k not in ("fbclid", "gclid")
+        )
         return u.scheme, u.hostname, u.port, u.path or "/", params
     except ValueError:
         return None
@@ -66,16 +92,22 @@ VERSION = re.compile(r"\b(?:v(?:ersion)?\s*(\d+(?:\.\d+)*)|(\d+(?:\.\d+)+))\b")
 YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
 DOCS = {"docs", "documentation", "manual", "reference", "howto"}
 ANNUAL = re.compile(r"\b(?:annual report|10[- ]?k)\b")
-PLAN = re.compile(r"\b(?:(?:investment|pension|savings|retirement|benefit) plan|11-k)\b")
-GENERIC = DOCS | set("the and for with from of in on official current latest annual report pricing map guide investor investors".split())
+PLAN = re.compile(
+    r"\b(?:(?:investment|pension|savings|retirement|benefit) plan|11-k)\b"
+)
+GENERIC = DOCS | set(
+    "the and for with from of in on official current latest annual report pricing map guide investor investors".split()
+)
 
 
 def versions(text):
     return {a or b for a, b in VERSION.findall(text)}
 
 
-PRE = re.compile(r"(?i)\b(?:alpha|beta|nightly|canary|pre[- ]?release|release candidate|dev)\b"
-                 r"|\d(?:[.-]?(?:a|b|alpha|beta|rc|dev|pre)\d*)\b")
+PRE = re.compile(
+    r"(?i)\b(?:alpha|beta|nightly|canary|pre[- ]?release|release candidate|dev)\b"
+    r"|\d(?:[.-]?(?:a|b|alpha|beta|rc|dev|pre)\d*)\b"
+)
 ENVIRONMENT = re.compile(r"(?:^|[.-])(?:preview|staging|stage)(?:[.-]|$)")
 
 
@@ -92,8 +124,10 @@ def doc_release(row, key):
 
 
 def preview(key):
-    return bool(ENVIRONMENT.search(key[1]) or
-                re.match(r"^/(?:preview|staging)(?:/|$)", key[3], re.I))
+    return bool(
+        ENVIRONMENT.search(key[1])
+        or re.match(r"^/(?:preview|staging)(?:/|$)", key[3], re.I)
+    )
 
 
 def unstable(row, key):
@@ -103,10 +137,15 @@ def unstable(row, key):
 def early_publication(evidence, published, year):
     # A calendar-year report cannot be complete before that year closes.
     # Do not impose a calendar year on an explicitly different fiscal period.
-    if re.search(r"\b(?:fiscal year|fy\s*\d{4}|year ended|period of report)\b", evidence):
+    if re.search(
+        r"\b(?:fiscal year|fy\s*\d{4}|year ended|period of report)\b", evidence
+    ):
         return False
-    match = re.search(r"\bpublished(?: on)?\s*:?\s*(?:(\d{4})-\d\d-\d\d|"
-                      r"[a-z]{3,9} \d{1,2}(?:st|nd|rd|th)?,? (\d{4}))\b", evidence)
+    match = re.search(
+        r"\bpublished(?: on)?\s*:?\s*(?:(\d{4})-\d\d-\d\d|"
+        r"[a-z]{3,9} \d{1,2}(?:st|nd|rd|th)?,? (\d{4}))\b",
+        evidence,
+    )
     if match:
         return int(match[1] or match[2]) <= year
     return bool(published and published.year <= year)
@@ -122,11 +161,17 @@ def reporting_year(row, title, evidence):
         if match:
             return match[0]
     for field in (evidence, title):
-        match = re.search(r"\b(?:fy\s*|(?:fiscal year|year ended|period of report)\D{0,20}(?:\d{1,2},? )?)((?:19|20)\d{2})\b", field)
+        match = re.search(
+            r"\b(?:fy\s*|(?:fiscal year|year ended|period of report)\D{0,20}(?:\d{1,2},? )?)((?:19|20)\d{2})\b",
+            field,
+        )
         if match:
             return match[1]
     for field in (evidence, title):
-        match = re.search(r"\b((?:19|20)\d{2})\s+annual report\b|\bannual report (?:for )?((?:19|20)\d{2})\b", field)
+        match = re.search(
+            r"\b((?:19|20)\d{2})\s+annual report\b|\bannual report (?:for )?((?:19|20)\d{2})\b",
+            field,
+        )
         if match:
             return match[1] or match[2]
     return None
@@ -137,8 +182,12 @@ def fingerprint(host, fields):
     tokens = re.findall(r"\w+", " ".join(fields))
     if len(tokens) < 12:
         return None
-    facts = tuple(t for t in tokens if any(c.isdigit() for c in t) or
-                  t in {"no", "not", "never", "without", "except", "only"})
+    facts = tuple(
+        t
+        for t in tokens
+        if any(c.isdigit() for c in t)
+        or t in {"no", "not", "never", "without", "except", "only"}
+    )
     return host.removeprefix("www."), facts, set(zip(tokens, tokens[1:], tokens[2:]))
 
 
@@ -146,8 +195,10 @@ def duplicate(mark, kept):
     if mark is None:
         return False
     host, facts, grams = mark
-    return any(host == h and facts == f and len(grams & g) >= .8 * len(grams | g)
-               for h, f, g in kept)
+    return any(
+        host == h and facts == f and len(grams & g) >= 0.8 * len(grams | g)
+        for h, f, g in kept
+    )
 
 
 def rank(rows, query, role=None, days=None, today=None):
@@ -193,15 +244,21 @@ def rank(rows, query, role=None, days=None, today=None):
         if not key:
             continue
         title = row.get("title") or row["url"]
-        evidence = row.get("content") or row.get("snippet") or row.get("description") or ""
+        evidence = (
+            row.get("content") or row.get("snippet") or row.get("description") or ""
+        )
         # A fallback URL is display metadata. Never match phrases across fields.
-        fields = (normalize(title).casefold() if title != row["url"] else "",
-                  normalize(evidence).casefold())
+        fields = (
+            normalize(title).casefold() if title != row["url"] else "",
+            normalize(evidence).casefold(),
+        )
         text = " ".join(fields)
         tokens = words(text)
         published = parsed(row.get("published_date") or row.get("date"))
         effective = re.search(r"\beffective(?: from| on)?\s+(\d{4}-\d\d-\d\d)", text)
-        start = parsed(row.get("effective_date")) or (parsed(effective[1]) if effective else None)
+        start = parsed(row.get("effective_date")) or (
+            parsed(effective[1]) if effective else None
+        )
         end = parsed(row.get("expires"))
         if (start or published or cutoff) > cutoff or (end and end < cutoff):
             continue
@@ -211,13 +268,23 @@ def rank(rows, query, role=None, days=None, today=None):
         host, path = key[1], key[3].casefold()
         labels = host.split(".")
         # Ignore arbitrary leading subdomains and public suffix-like labels.
-        idx = -3 if len(labels) >= 3 and len(labels[-1]) == 2 and len(labels[-2]) <= 3 else -2
+        idx = (
+            -3
+            if len(labels) >= 3 and len(labels[-1]) == 2 and len(labels[-2]) <= 3
+            else -2
+        )
         site = labels[idx] if len(labels) >= abs(idx) else ""
         context = words(path) | set(labels[:-1])
         intent = terms - {site} - GENERIC
-        specific = bool(intent & tokens) if intent else bool(
-            (annual and ANNUAL.search(text)) or (doc_query and DOCS & tokens)
-            or (terms & tokens & {"pricing", "map", "guide"}))
+        specific = (
+            bool(intent & tokens)
+            if intent
+            else bool(
+                (annual and ANNUAL.search(text))
+                or (doc_query and DOCS & tokens)
+                or (terms & tokens & {"pricing", "map", "guide"})
+            )
+        )
         topical = specific and bool(subjects & tokens)
         named = site in subjects and topical
         if annual and not (subjects & tokens):
@@ -231,30 +298,50 @@ def rank(rows, query, role=None, days=None, today=None):
         period = reporting_year(row, *fields) if annual else None
         heading = fields[0] or fields[1][:120]
         wrong_type = annual and bool(PLAN.search(q)) != bool(PLAN.search(heading))
-        if annual and re.search(r"\b(?:quarterly report|10-q|proxy statement)\b", heading):
+        if annual and re.search(
+            r"\b(?:quarterly report|10-q|proxy statement)\b", heading
+        ):
             wrong_type = True
-        years = {period} if period else (set() if annual else set(YEAR.findall(fields[0])))
-        repeated = len(terms) >= 2 and (fields[0].count(q) >= 2 or fields[1].count(q) >= 4)
-        legacy = bool(tokens & {"archived", "obsolete", "legacy", "deprecated"} or
-                      re.search(r"\bend[- ]of[- ]life\b", text))
+        years = (
+            {period} if period else (set() if annual else set(YEAR.findall(fields[0])))
+        )
+        repeated = len(terms) >= 2 and (
+            fields[0].count(q) >= 2 or fields[1].count(q) >= 4
+        )
+        legacy = bool(
+            tokens & {"archived", "obsolete", "legacy", "deprecated"}
+            or re.search(r"\bend[- ]of[- ]life\b", text)
+        )
         release = doc_release(row, key) if compare_docs else ()
         older = bool(release and release < newest)
-        premature = bool(annual and year and early_publication(fields[1], published, int(year[0])))
+        premature = bool(
+            annual and year and early_publication(fields[1], published, int(year[0]))
+        )
         if premature and period == year[0]:
             years = set()
         measurement = bool(tokens & {"measured", "methodology", "dataset"})
-        independent = bool(terms & {"independent", "benchmark", "measurements", "review"})
+        independent = bool(
+            terms & {"independent", "benchmark", "measurements", "review"}
+        )
 
         signals = dict(
             provider=min(1, max(0, float(row.get("score") or 0))),
             coverage=len(terms & tokens) / max(1, len(terms)),
-            exact=all(any(re.search(r"(?<!\w)" + re.escape(p) + r"(?!\w)", field)
-                          for field in fields) for p in phrases),
+            exact=all(
+                any(
+                    re.search(r"(?<!\w)" + re.escape(p) + r"(?!\w)", field)
+                    for field in fields
+                )
+                for p in phrases
+            ),
             role=bool(audience & tokens),
             primary=measurement and bool(tokens & terms),
-            independent_evidence=independent and measurement and bool(subjects & tokens),
+            independent_evidence=independent
+            and measurement
+            and bool(subjects & tokens),
             authority=named and not independent and not wrong_type and not repeated,
-            documentation=topical and ((docs and doc_query) or (annual and investor and not wrong_type)),
+            documentation=topical
+            and ((docs and doc_query) or (annual and investor and not wrong_type)),
             preview=preview(key),
             prerelease=compare_docs and unstable(row, key),
             legacy=compare_docs and (legacy or older),
@@ -263,22 +350,39 @@ def rank(rows, query, role=None, days=None, today=None):
             period=bool(year and year[0] in years),
             wrong_period=premature or bool(year and years and year[0] not in years),
             stuffing=repeated,
-            copied=bool(tokens & {"affiliate","sponsored","syndicated"}),
-            stale=bool(tokens & {"superseded","expired","obsolete","suspended","repealed"}) and not target,
-            recent=1/(1+age/365) if (start or published) else 0,
+            copied=bool(tokens & {"affiliate", "sponsored", "syndicated"}),
+            stale=bool(
+                tokens & {"superseded", "expired", "obsolete", "suspended", "repealed"}
+            )
+            and not target,
+            recent=1 / (1 + age / 365) if (start or published) else 0,
             version=matched,
             mismatch=bool(requested and found and not matched),
         )
-        score = sum(w[k]*v for k,v in signals.items())
+        score = sum(w[k] * v for k, v in signals.items())
         if not (signals["coverage"] or signals["provider"] or signals["exact"]):
             continue
-        reasons = [label for k,label in (("exact","Exact match"),("role","Role match"),
-                   ("period","Requested year"),("version","Requested version"),("stale","Check status"),("copied","Commercial or copied"))
-                   if signals[k]]
+        reasons = [
+            label
+            for k, label in (
+                ("exact", "Exact match"),
+                ("role", "Role match"),
+                ("period", "Requested year"),
+                ("version", "Requested version"),
+                ("stale", "Check status"),
+                ("copied", "Commercial or copied"),
+            )
+            if signals[k]
+        ]
         why = ". ".join(reasons + [evidence or title])[:300]
-        result = dict(url=row["url"], title=title, date=published.isoformat() if published else None,
-                      trust=round(min(1,max(0,score / ceiling)),4), why=why)
-        ranked.append((score,key,result,fingerprint(host, fields)))
+        result = dict(
+            url=row["url"],
+            title=title,
+            date=published.isoformat() if published else None,
+            trust=round(min(1, max(0, score / ceiling)), 4),
+            why=why,
+        )
+        ranked.append((score, key, result, fingerprint(host, fields)))
     seen = set()
     output = []
     kept = []
@@ -295,5 +399,6 @@ def rank(rows, query, role=None, days=None, today=None):
 
 
 def encode(results):
-    return json.dumps({"results":results}, ensure_ascii=False, separators=(",",":")).encode()
-
+    return json.dumps(
+        {"results": results}, ensure_ascii=False, separators=(",", ":")
+    ).encode()

@@ -34,3 +34,5 @@ node_modules/
 .idea/
 .DS_Store
 Thumbs.db
+Shritama/
+live_find*.json
