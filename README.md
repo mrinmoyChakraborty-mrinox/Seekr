@@ -20,7 +20,7 @@ Built for the **Search for Agents** challenge at Hack the Flame 2.0 × Quackatho
 
 | Endpoint | Purpose | State |
 |---|---|---|
-| `POST /find` | Discover and rank sources | In progress |
+| `POST /find` | Discover and rank sources | Integrated, see [FIND.md](FIND.md) |
 | `POST /inspect` | Outline a page without returning all of it | Working |
 | `POST /open` | Return the exact text of one slice | In progress |
 
@@ -95,6 +95,10 @@ See the [benchmark guide](https://hack.produck.dev/flame/benchmark) for the full
 ```text
 app/
   main.py      Routes, deadlines and response size limits
+  find.py      Search router and standalone entry point
+  discovery.py Benchmark and public search providers
+  ranking.py   Search result scoring and deduplication
+  responses.py Shared deadlines, limits and error handling
   schemas.py   Request and response models
   access.py    Guarded HTTP fetching and authorised sessions
   render.py    Playwright rendering
