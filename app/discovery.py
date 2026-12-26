@@ -19,7 +19,9 @@ from bs4 import BeautifulSoup
 from dotenv import dotenv_values
 
 from .access import SITE, Access, origin, parse
-from .ranking import ANNUAL, DOCS, FINANCIAL, ROLE_TERMS, evidence_needs, history_intent, identity, listing, normalize, rank, role_terms, words
+from .ranking import (ANNUAL, DOCS, FINANCIAL, ROLE_TERMS, evidence_needs,
+                      history_intent, identity, legal_request, listing, normalize,
+                      rank, role_terms, words)
 from .schemas import Failure, FindRequest, FindResponse
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -279,6 +281,8 @@ def primary_reason(entry, query):
         codes = SCRIPT_CODES.get(dominant_script(query), ())
         if len(codes) > 1 and locale not in words(query):
             return None
+    if entry.get("opinion") in {"opinion", "cited opinion"}:
+        return "matching judicial opinion evidence"
     if parts.get("primary") and words(query) & {
         "measurement", "measurements", "measured", "research", "study", "studies",
         "dataset", "datasets", "methodology", "benchmark", "benchmarks", "experiment",
@@ -292,7 +296,7 @@ def primary_reason(entry, query):
 def search_depth(query, days):
     """Classify the original question before a focused search drops context."""
     q = query.casefold()
-    if days or FINANCIAL.search(q) or evidence_needs(q):
+    if days or FINANCIAL.search(q) or evidence_needs(q) or legal_request(query):
         return "advanced"
     if re.search(
         r"\b(?:judge?ments?|court opinions?|majority opinions?|court rulings?|"
@@ -312,6 +316,20 @@ def search_depth(query, days):
 
 def focused_searches(query):
     """Return a pair of complementary public searches, or keep the baseline."""
+    legal = legal_request(query)
+    if legal:
+        caption, citation = legal
+        subject = f'"{caption}"' if caption else query
+        if citation:
+            if caption:
+                subject += f' "{citation}"'
+            elif f'"{citation}"' not in query:
+                subject = query.replace(citation, f'"{citation}"', 1)
+        if caption:
+            for year in re.findall(r"\b(?:19|20)\d{2}\b", query):
+                if year not in subject:
+                    subject += " " + year
+        return subject + " full court opinion judgment", None
     terms = words(query)
     if ANNUAL.search(query.casefold()):
         return query, None
@@ -484,6 +502,8 @@ def complementary_search(query, role, planned, results):
 
 def rewrite(query, role):
     # Fallback when no focused follow-up was selected.
+    if legal_request(query):
+        return query + ' "opinion of the court" full text'
     terms = words(query)
     if ANNUAL.search(query.casefold()):
         hint = "official investor relations filings"
@@ -617,7 +637,7 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
     ))
     if role_satisfied:
         followup = None
-    elif enabled and not retried:
+    elif enabled and not retried and not legal_request(query):
         needs_name = followup and followup.endswith(" biography date of birth")
         followup = complementary_search(query, req.role, followup, first.results)
         if needs_name and not followup:

@@ -494,6 +494,94 @@ def public_evidence(history, release, text, title, path, context, tokens):
     return False, False
 
 
+REPORTER = re.compile(
+    r"\b\d{1,4}\s+(?:U\.?\s*S\.?|S\.?\s*Ct\.?|F\.?(?:\s*Supp\.?)?(?:\s*[234](?:d|th))?|"
+    r"[A-Z]{1,3}\.\s*(?:2d|3d)|SCC|SCR)\s+\d{1,6}\b|"
+    r"\[\d{4}\]\s+[A-Z]{2,10}\s+\d+\b", re.I)
+PARTY_WORD = r"(?:[A-Z][\w'’\-]*|of|the|and|for)"
+CASE_NAME = re.compile(
+    rf"\b[A-Z][\w'’\-]*(?: {PARTY_WORD}){{0,7}} (?:v|vs)\. "
+    rf"[A-Z][\w'’\-]*(?: {PARTY_WORD}){{0,7}}\b")
+
+
+def legal_request(query):
+    """Preserve supplied spelling and reporter punctuation for provider searches."""
+    text = normalize(query)
+    citation = REPORTER.search(text)
+    case = CASE_NAME.search(text)
+    if not (citation or case or re.search(
+        r"\b(?:v(?:s)?\.\s+\w|court (?:held|holds|opinion|ruling|decision|judgment)|"
+        r"majority opinion|opinion of the court|backs the claim|legal judge?ments?)\b", text, re.I
+    )):
+        return None
+    caption = case[0] if case else ""
+    caption = re.sub(r"^(?:In|Did|Does|What|Which|According to|Under|For|The case of) ", "", caption)
+    caption = re.sub(r" (?:and|for|the|of)$", "", caption)
+    return caption, citation[0] if citation else ""
+
+
+def opinion_evidence(request, fields, host, path, terms):
+    caption, citation = request
+    title, snippet = fields
+    text = title + " " + snippet
+    decoded = unquote(path).casefold()
+    slug = re.sub(r"[/_.-]+", " ", decoded)
+    labels = title + " " + slug
+    secondary = re.search(
+        r"\b(?:case brief|study (?:guide|notes|article)|case study|summary|summaries|commentary|"
+        r"encyclop(?:a?edia|edic)|\w*pedia|wiki\w*|dictionary|glossary|study guides?|"
+        r"analysis|explained|lesson|quiz|flashcards|blog|op ed)\b", labels)
+    if secondary or re.search(r"\b(?:this (?:article|study|guide)|we (?:analyze|summarize))\b", snippet[:180]):
+        return "commentary"
+
+    def compact(value):
+        return re.sub(r"[\s.]", "", value.casefold())
+
+    # A reporter reference in prose may just be a quotation. Prefer identifiers
+    # attached to the document itself, including reporter/volume/page paths.
+    titles = {compact(m[0]) for m in REPORTER.finditer(title)}
+    citations = titles | {compact(m[0]) for m in REPORTER.finditer(snippet)}
+    paths = {compact(m[0]) for m in REPORTER.finditer(slug)}
+    pair = re.search(r"\b(\d{1,4})\s+(.+?)\s+(\d{1,6})$", citation)
+    if pair:
+        volume, reporter, page = pair.groups()
+        if re.search(rf"(?<!\d){volume}[/_.-]+(?:{re.escape(compact(reporter))}[/_.-]+)?{page}(?!\d)", decoded):
+            paths.add(compact(citation))
+    elif not citation and re.search(r"/[a-z]{1,6}/\d{1,4}/\d{1,6}(?:/|$)", decoded):
+        paths.add("reporter path")
+    identifiers = titles | paths
+    if citation and identifiers and compact(citation) not in identifiers:
+        return None
+    cited = bool(citation and compact(citation) in (citations | paths))
+    named = bool(caption and any(compact(caption) in compact(field) for field in (*fields, slug)))
+    if citation and citations and not cited:
+        return None
+    if caption or citation:
+        if not (named or cited):
+            return None
+    elif not (terms - GENERIC - {"court", "held", "backs", "claim", "what", "which"}) & words(text):
+        return None
+    if paths and (named or cited):
+        return "citation path"
+    if titles and (named or cited):
+        return "cited opinion"
+    if re.search(r"\b(?:opinions?|judgments?|judgements?|full text|slip opinion)\b", labels):
+        return "opinion"
+    judicial = re.search(
+        r"\b(?:opinion of the court|delivered the opinion|majority opinion|"
+        r"we hold that|it is so ordered|judgment of the court)\b", text)
+    court = re.search(r"\b(?:supreme court|court of appeals|district court|high court|"
+                      r"court of justice|judiciary)\b", text) or "court" in host
+    record = re.search(r"\b(?:opinions?|judgments?|judgements?|caselaw|cases|"
+                       r"full text|slip opinion|decisions?)\b", labels)
+    dated = re.search(r"\b(?:decided|delivered|filed|pronounced)\b.{0,45}\b\d{4}\b", text)
+    if (judicial and (court or record or citations or dated or named)) or (
+        record and (court or citations or dated) and (named or cited or court)
+    ) or (named and citations and court):
+        return "possible opinion"
+    return None
+
+
 def evidence_needs(query):
     """Only diversify questions with distinct, recognizable evidence needs."""
     if ANNUAL.search(query):
@@ -536,7 +624,9 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
     w = weights()
     q = normalize(query).casefold()
     terms = words(q)
-    needs = evidence_needs(q) if public else {}
+    legal = legal_request(query)
+    opinion_priority = {}
+    needs = evidence_needs(q) if public and not legal else {}
     coverage = {}
     history = public and history_intent(terms) and not ANNUAL.search(q)
     release_query = public and "release" in terms and bool(terms & {"notes", "stable", "latest"})
@@ -722,6 +812,18 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
                 signals["document"] = True
             if weak:
                 signals["preview" if release_query else "copied"] = True
+        opinion = opinion_evidence(legal, fields, host, path, terms) if legal and not listing(key) else None
+        if opinion == "commentary":
+            signals.update(authority=False, primary=0, independent_evidence=0, document=False,
+                           wrong_document=True)
+        elif opinion == "possible opinion":
+            signals["document"] = True
+        elif opinion:
+            signals.update(document=True, authority=True, primary=opinion != "opinion")
+            if not (signals["preview"] or signals["copied"] or signals["language_mismatch"]):
+                opinion_priority[index] = {"citation path": 3, "cited opinion": 2, "opinion": 1}[opinion]
+            if year and re.search(rf"\b(?:decided|delivered|filed|pronounced)\b.{{0,45}}\b{year[0]}\b", text):
+                signals.update(period=True, wrong_period=False)
         if role and not listing(key):
             signals["role"] = role_strength(audience, fields, tokens, signals, path, terms)
             if signals["authority"] and not any(signals[k] for k in (
@@ -751,13 +853,15 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
                     coverage[index] = matches
         if trace is not None:
             trace[index] = dict(status="no relevance", base=score,
+                                opinion="cited opinion" if opinion == "citation path" else opinion,
+                                opinion_priority=opinion_priority.get(index, 0),
                                 locale=locale_hint(key),
                                 script_match=bool(query_script and not signals["language_mismatch"]
                                                   and any(dominant_script(f) == query_script for f in fields)),
                                 obsolete=bool(legacy or older or signals["stale"] or unstable(row, key)),
                                 parts={k: round(w[k] * v, 6) for k, v in signals.items() if v},
                                 release=release, newest=newest, ceiling=ceiling)
-        if not (signals["coverage"] or signals["provider"] or signals["exact"]):
+        if not (signals["coverage"] or signals["provider"] or signals["exact"] or index in opinion_priority):
             continue
         reasons = [
             label
@@ -885,7 +989,11 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
     seen_variants = set()
     output = []
     kept = []
-    for _, key, item, mark, index in evidence_order(ranked, coverage):
+    ordered = evidence_order(ranked, coverage)
+    if opinion_priority:
+        # Stable ordering preserves the relevance score within each evidence tier.
+        ordered.sort(key=lambda row: -opinion_priority.get(row[4], 0))
+    for _, key, item, mark, index in ordered:
         if len(output) == 10:
             break
         if key in seen or (public and variants[index] in seen_variants) or duplicate(mark, kept):
