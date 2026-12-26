@@ -3,6 +3,8 @@
 from itertools import groupby
 from urllib.parse import unquote
 
+from bs4 import Comment, NavigableString, Tag
+
 from .outline import visible
 
 
@@ -18,7 +20,13 @@ def span(cell, attribute, limit):
 
 
 def cell_text(cell):
-    return " ".join(visible(cell).split()).replace("\\", "\\\\").replace("|", "\\|")
+    parts = [
+        " " if isinstance(node, Tag) else str(node)
+        for node in cell.descendants
+        if (isinstance(node, Tag) and node.name == "br")
+        or (isinstance(node, NavigableString) and not isinstance(node, Comment))
+    ]
+    return " ".join("".join(parts).split()).replace("\\", "\\\\").replace("|", "\\|")
 
 
 def table_text(table):

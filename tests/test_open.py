@@ -218,3 +218,65 @@ def test_open_table_includes_linked_footnote_but_not_other_notes(monkeypatch):
         "Note: In millions.",
         "Note: [1] Excludes temporary residents.",
     ]
+
+
+def test_chart_preserves_repeated_values_and_warns_without_data():
+    from bs4 import BeautifulSoup
+
+    from app.evidence import chart_text
+
+    svg = BeautifulSoup(
+        '<svg><text>Q1</text><text>24</text><text>Q2</text><text>24</text></svg>',
+        "html.parser",
+    ).svg
+    assert chart_text(svg) == ("Q1\n24\nQ2\n24", True)
+    canvas = BeautifulSoup('<canvas aria-label="Power use"></canvas>', "html.parser").canvas
+    assert chart_text(canvas) == ("Power use", True)
+
+
+def test_open_preserves_list_number_resets_and_blockquote_continuity(monkeypatch):
+    html = (
+        "<blockquote>Do <em>not</em> file<br>unless <a>authorized</a>.</blockquote>"
+        "<ol><li>First</li><li value='7'>Seventh</li><li>Eighth</li></ol>"
+    )
+    monkeypatch.setattr(
+        Access, "get", AsyncMock(return_value=Page(URL, html.encode(), "text/html"))
+    )
+    with TestClient(app) as client:
+        reply = client.post("/inspect", json={**BASE, "query": "authorized"}).json()
+        item = reply["outline"][0]
+        result = client.post("/open", json={**BASE, "slice_id": item["slice_id"]}).json()
+    assert result["content"].splitlines() == [
+        "Do not file unless authorized.", "1. First", "7. Seventh", "8. Eighth",
+    ]
+
+
+def test_oversized_single_line_preserves_unicode_and_escapes():
+    from app.evidence import MAX_BYTES, fit_response
+    from app.schemas import OpenResponse
+
+    line = ('山"' * 60_000)
+    response = OpenResponse(slice_id="a", kind="section", content=line, date=None, warnings=[])
+    fitted = fit_response(response, [line])
+    assert fitted.content and line.startswith(fitted.content)
+    assert len(fitted.model_dump_json().encode("utf-8")) <= MAX_BYTES
+    assert fitted.warnings[-1].code == "partial"
+
+
+def test_table_preserves_inline_currency_and_financial_punctuation():
+    from bs4 import BeautifulSoup
+
+    from app.tables import table_text
+
+    table = BeautifulSoup(
+        '<table><caption>USD millions</caption><tr><th>Metric</th>'
+        '<th colspan="2">Fiscal years</th></tr><tr><td>Loss</td>'
+        '<td>(<span>$</span><strong>1,234</strong><sup>.50</sup>)</td><td></td></tr>'
+        '<tfoot><tr><td colspan="3">Amounts exclude tax.</td></tr></tfoot></table>',
+        "html.parser",
+    ).table
+    result = table_text(table)
+    assert "Metric | Fiscal years | Fiscal years" in result
+    assert "Loss | ($1,234.50) | " in result
+    assert "USD millions" in result
+    assert "Amounts exclude tax." in result
