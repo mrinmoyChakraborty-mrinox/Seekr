@@ -22,7 +22,7 @@ Built for the **Search for Agents** challenge at Hack the Flame 2.0 × Quackatho
 |---|---|---|
 | `POST /find` | Discover and rank sources | Integrated, see [FIND.md](FIND.md) |
 | `POST /inspect` | Outline a page without returning all of it | Working |
-| `POST /open` | Return the exact text of one slice | In progress |
+| `POST /open` | Return the selected evidence | Integrated |
 
 ## Features
 
@@ -74,13 +74,15 @@ Example response:
 }
 ```
 
+For POST /open, pass the same contract, URL and optional account as /inspect, plus the selected slice_id. Omit query. The server fetches the page again and rejects stale or unknown IDs with not_found. Table rows use pipe-separated cells. The date is currently null.
+
 ## Testing
 
 ```bash
 python -m pytest -q
 ```
 
-To run the benchmark smoke check (Bash and Node.js 22+), once all three endpoints are connected:
+To run the benchmark smoke check (Bash and Node.js 22+), with a configured public search key:
 
 ```bash
 export PORT=8787
@@ -102,6 +104,7 @@ app/
   schemas.py   Request and response models
   access.py    Guarded HTTP fetching and authorised sessions
   render.py    Playwright rendering
+  evidence.py  Open a selected section, table or chart by slice ID
   outline.py   Parsing, slicing, ranking and warnings
 tests/         Offline tests and fixtures
 ```
