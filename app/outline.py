@@ -1,4 +1,6 @@
 from copy import deepcopy
+from itertools import groupby
+from urllib.parse import unquote
 import asyncio
 import hashlib
 import hmac
@@ -18,6 +20,7 @@ from dataclasses import dataclass
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
+from .diagnostics import extracted
 from .access import Access
 from .publication import publication_date
 from .render import render
@@ -214,6 +217,8 @@ class Piece:
     expires: date | None = None
     body: str = ""
     row_labels: tuple[str, ...] = ()
+    summary: bool = False
+    years: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -267,11 +272,35 @@ class Snapshot:
                 (weights[a] + weights[b]) / 2 for a, b in sorted(adjacent)
             )
 
+        requested_years = {w for w in terms if re.fullmatch(r"(?:19|20)\d{2}", w)}
+        statement = "balance sheet" in phrase or "financial position" in phrase
+
         def relevance(item):
             piece, heading, body = item
             value = 1.5 * score(heading) + score(body)
             if value and piece.info.kind == "table" and body[0]:
                 value *= 1.25
+                if requested_years and piece.years:
+                    value *= 0.45 + len(requested_years & piece.years) / len(
+                        requested_years
+                    )
+                if statement and re.search(
+                    r"balance sheets?|financial position", piece.info.title, re.I
+                ):
+                    value *= 1.6
+                if terms & {"overall", "tournament", "final", "standings"}:
+                    heading_words = set(re.findall(r"\w+", piece.info.title.casefold()))
+                    if (
+                        heading_words & {"overall", "standings", "aggregate"}
+                        and "group" not in heading_words
+                    ):
+                        value *= 1.35
+                    elif "group" in heading_words and "group" not in terms:
+                        value *= 0.65
+                if piece.summary and terms.intersection(
+                    {"total", "totals", "overall", "aggregate"}
+                ):
+                    value *= 1.2
             if as_of and piece.expires and piece.expires < as_of:
                 value *= 0.2
             if as_of and piece.effective:
@@ -291,9 +320,16 @@ class Snapshot:
         words = re.findall(r"\w+", query.casefold())[:128]
         terms = set(words)
         if words:
-            selected = select_outline(self._scored(words, full_date(query)))
+            scored = self._scored(words, full_date(query))
+            selected = select_outline(scored)
+            if len(scored) > 6 and (
+                terms & {"and", "both", "versus", "compare", "each", "respectively"}
+                or "," in query
+                or len(re.findall(r"\b(?:19|20)\d{2}\b", query)) > 1
+            ):
+                selected = cover_rows(scored, selected, terms)
         else:
-            selected = list(self.pieces.values())[:15]
+            selected = select_outline([(p, 0, set()) for p in self.pieces.values()])
         items = [outline_entry(piece, terms) for piece in selected]
         reply = InspectResponse(outline=items, warnings=self.warnings.copy())
         if len(items) < len(self.pieces):
@@ -304,6 +340,63 @@ class Snapshot:
                 )
             )
         return reply
+
+
+def row_terms(text):
+    return set(re.findall(r"\w+", text.casefold())) - {
+        "and",
+        "or",
+        "the",
+        "to",
+        "in",
+        "of",
+        "on",
+        "for",
+        "as",
+        "at",
+        "a",
+        "an",
+        "from",
+        "by",
+        "is",
+        "with",
+        "year",
+        "years",
+    }
+
+
+def cover_rows(scored, selected, terms):
+    """Keep complementary row labels even when repeated headings dominate ranking."""
+    wanted = row_terms(" ".join(terms))
+    years = {word for word in wanted if re.fullmatch(r"(?:19|20)\d{2}", word)}
+    wanted -= years
+    covered = set()
+    priority = []
+    for piece, score, _ in scored:
+        if (
+            score <= 0
+            or not piece.row_labels
+            or (years and piece.years and years.isdisjoint(piece.years))
+        ):
+            continue
+        hits = set()
+        for label in piece.row_labels:
+            hits.update(wanted & row_terms(label))
+        if hits - covered:
+            priority.append(piece)
+            covered.update(hits)
+        if len(priority) >= 8 or covered == wanted:
+            break
+    if len(priority) < 2 and all(
+        p.info.slice_id in {q.info.slice_id for q in selected} for p in priority
+    ):
+        return selected
+    # Give each different requested metric a place near the top, without
+    # changing the best result or the IDs that /open resolves.
+    unique = {}
+    for piece in [selected[0], *priority, *selected]:
+        unique.setdefault(piece.info.slice_id, piece)
+    return list(unique.values())[:20]
 
 
 def select_outline(scored):
@@ -328,6 +421,16 @@ def select_outline(scored):
         if hits - covered:
             chosen.add(i)
             covered.update(hits)
+    # Broad queries can tie across dozens of tables. Keep summary rows even
+    # when the query omitted "total", without crowding out specific matches.
+    summaries = [
+        i
+        for i, (piece, score, _) in enumerate(scored)
+        if getattr(piece, "summary", False) and score >= best * 0.4 and i not in chosen
+    ]
+    for i in summaries[:2] + summaries[-1:]:
+        if len(chosen) < limit:
+            chosen.add(i)
     for i in range(min(limit, len(scored))):
         if len(chosen) >= limit:
             break
@@ -339,6 +442,8 @@ def outline_entry(piece, terms):
     """Compact a response copy without changing cached titles or evidence."""
     title = piece.info.title
     label = ""
+    if piece.summary and "total" not in title.casefold():
+        title += " [Summary]"
     if terms and piece.row_labels:
 
         def score(row):
@@ -451,30 +556,130 @@ def row_parts(row, budget):
             yield fragment
 
 
+def expand_rowspans(rows):
+    """Materialize carried cells before splitting, respecting tbody boundaries."""
+    from .tables import span
+
+    remaining = 50000
+    for _, group in groupby(rows, key=lambda row: id(row.parent)):
+        group = list(group)
+        carried = {}
+        for index, row in enumerate(group):
+            placed = {
+                col: cell for col, (cell, until) in carried.items() if index < until
+            }
+            carried = {col: entry for col, entry in carried.items() if index < entry[1]}
+            occupied = {
+                slot
+                for col, cell in placed.items()
+                for slot in range(col, col + (span(cell, "colspan", 1000) or 1))
+            }
+            col = 0
+            for cell in row.find_all(["th", "td"], recursive=False):
+                width = span(cell, "colspan", 1000) or 1
+                height = span(cell, "rowspan", len(group)) or len(group)
+                while any(i in occupied for i in range(col, col + width)):
+                    col += 1
+                placed[col] = cell
+                if height > 1:
+                    carried[col] = cell, index + height
+                col += width
+            clone = Tag(name="tr", attrs=dict(row.attrs))
+            for pos, cell in sorted(placed.items()):
+                remaining -= 1
+                if remaining < 0:
+                    raise Failure("unsupported")
+                copy = deepcopy(cell)
+                copy.attrs.pop("rowspan", None)
+                clone.append(copy)
+            yield clone
+
+
+def column_headers(rows):
+    explicit = [r for r in rows if r.find_parent("thead")]
+    if explicit:
+        return explicit
+    headers = []
+    for row in rows[:8]:
+        cells = row.find_all(["td", "th"], recursive=False)
+        labels = [clean(visible(c)) for c in cells if visible(c)]
+        text = " ".join(labels)
+        if (
+            not labels
+            or (cells and all(c.name == "th" for c in cells))
+            or re.fullmatch(
+                r".{0,24}\bin (?:thousands|millions|billions)\b.{0,30}", text, re.I
+            )
+            or re.search(r"\b(?:19|20)\d{2}\b", text)
+            and all(
+                not re.search(r"\d", v) or re.search(r"\b(?:19|20)\d{2}\b", v)
+                for v in labels
+            )
+            or not headers
+            and len(labels) > 1
+            and not re.search(r"\d", text)
+            and re.search(
+                r"\b(?:year|metric|amount|country|region|rank|name|units|total|type|code|description)\b",
+                text,
+                re.I,
+            )
+        ):
+            headers.append(row)
+        else:
+            break
+    return headers
+
+
 def table_parts(table):
-    """Keep rows atomic and carry the column labels into each openable range."""
+    # A detached fragment needs its own local targets for /open's note lookup.
+    previous = table.find_previous_sibling()
+    if previous and previous.name in ("p", "h1", "h2", "h3", "h4", "h5", "h6", "small"):
+        units = clean(visible(previous))
+        if len(units) <= 140 and re.search(
+            r"\b(?:in|USD|EUR|GBP|INR)\s+(?:thousands|millions|billions)\b", units, re.I
+        ):
+            if not table.caption:
+                table.insert(0, Tag(name="caption"))
+            if units not in visible(table.caption):
+                table.caption.append(NavigableString(" " + units))
     if len(visible(table)) <= LIMIT:
         yield table
         return
-    rows = [r for r in table.find_all("tr") if r.find_parent("table") is table]
-    headers = [r for r in rows if r.find_parent("thead")]
-    if not headers and rows and rows[0].find("th") and not rows[0].find("td"):
-        headers = rows[:1]
-    if not headers:
-        # Financial filings often use TD-only year and unit headers.
-        for row in rows[:5]:
-            label = clean(visible(row))
-            if not label:
-                headers.append(row)
-            elif len(re.findall(r"\b(?:19|20)\d{2}\b", label)) >= 2 and not re.search(
-                r"\d,\d{3}", label
+    root = next(reversed(list(table.parents)), table)
+    refs = set(table.get("aria-describedby", "").split())
+    refs.update(unquote(a["href"][1:]) for a in table.select('a[href^="#"]'))
+    notes = {}
+    if refs:
+        for target in root.find_all(id=True):
+            if (
+                target["id"] in refs
+                and target is not table
+                and not target.find("table")
             ):
-                headers.append(row)
-                break
-            elif re.search(r"\bin (?:thousands|millions|billions)\b", label, re.I):
-                headers.append(row)
-            else:
-                break
+                notes[target["id"]] = visible(target)
+
+    def attach(part):
+        if notes:
+            wrapper = Tag(name="div")
+            wrapper.append(part)
+            needed = set(part.get("aria-describedby", "").split())
+            needed.update(unquote(a["href"][1:]) for a in part.select('a[href^="#"]'))
+            part.linked_notes = tuple(
+                (ref, notes[ref]) for ref in sorted(needed & notes.keys())
+            )
+            for ref in sorted(needed & notes.keys()):
+                note = Tag(name="span", attrs={"id": ref})
+                note.append(NavigableString(notes[ref]))
+                wrapper.append(note)
+        return part
+
+    rows = [r for r in table.find_all("tr") if r.find_parent("table") is table]
+    headers = column_headers(rows)
+    if table.find(attrs={"rowspan": True}):
+        indices = {id(r) for r in headers}
+        expanded = list(expand_rowspans(rows))
+        headers = [new for old, new in zip(rows, expanded) if id(old) in indices]
+        rows = expanded
     header_ids = {id(r) for r in headers}
     data = [r for r in rows if id(r) not in header_ids]
     if not data:
@@ -499,12 +704,12 @@ def table_parts(table):
     ):
         cost = len(visible(row)) + 1
         if size + cost > LIMIT and part.tbody.contents:
-            yield part
+            yield attach(part)
             part = deepcopy(base)
             size = overhead
         part.tbody.append(deepcopy(row))
         size += cost
-    yield part
+    yield attach(part)
 
 
 def normalize(root, statuses=None):
@@ -727,6 +932,21 @@ def build(html, req, final_url, *, document=False, after_render=False):
         and (script.get("src") or script.get_text(strip=True))
         for script in scripts
     )
+    # Ignore controls for optional actions such as posting or bookmarking.
+    gated_container = any(
+        tag.name in {"main", "section", "article", "ol", "ul", "div", "aside", "body"}
+        and not tag.find_parent(
+            ["nav", "header", "footer", "form", "template", "script"]
+        )
+        and not re.match(
+            r"^(?:sign in to )?(?:post|reply|bookmark|like)\b",
+            clean(visible(tag)),
+            re.I,
+        )
+        for tag in root.select(
+            '[data-login-required="true" i],[data-auth-required="true" i],[data-requires-login="true" i]'
+        )
+    )
     for tag in root.select(
         "head,script,style,template,noscript,[hidden],[aria-hidden=true i],input[type=hidden i]"
     ):
@@ -759,6 +979,22 @@ def build(html, req, final_url, *, document=False, after_render=False):
         r"\b(?:sign|log)[ -]?in (?:is )?(?:required )?to (?:view|see|read|access|unlock) (?:the |all |remaining |full |other |hidden |\d+ )*(?:replies|answers|responses|comments|rest of (?:this|the) (?:thread|article))\b",
         clean(root.get_text(" ", strip=True)),
         re.I,
+    )
+    locked_replies = locked_replies or re.search(
+        r"\b(?:replies|answers|comments|responses)\b(?:[.:! -]*|[^.!?]{1,65})\b(?:members? only|hidden until you (?:sign|log)[ -]?in|(?:log[ -]?in|sign[ -]?in|authentication) (?:is )?required(?! (?:to|for) (?:post|add|writ|repl))|only (?:visible|available) to (?:registered|signed[ -]in|logged[ -]in) (?:users|members))\b"
+        r"|\b(?:must be|need to be) (?:logged|signed)[ -]?in to (?:read|view|see|access) (?:the |all |\d+ )*(?:replies|comments|answers|responses)\b",
+        clean(root.get_text(" ", strip=True)),
+        re.I,
+    )
+    locked_replies = (
+        locked_replies
+        or gated_container
+        or re.search(
+            r"\b(?:only (?:registered|logged[ -]in|signed[ -]in) (?:members|users) (?:may|can) (?:see|view|read|access)|(?:please )?(?:log[ -]?in|sign[ -]?in|authenticate) (?:or register )?to (?:reveal|show|display|read|view|access)) (?:these |the |all |remaining |\d+ )*(?:posts|replies|comments|answers|responses|discussion)\b"
+            r"|\b(?:[1-9]\d* (?:replies|answers|comments|responses))\s*[-:., ]*(?:please )?(?:sign[ -]?in|log[ -]?in) to (?:continue|read more|view them|see them)\b",
+            clean(root.get_text(" ", strip=True)),
+            re.I,
+        )
     )
     if not document and locked_replies:
         warnings.append(
@@ -825,7 +1061,11 @@ def build(html, req, final_url, *, document=False, after_render=False):
             code.clear()
             code.append(NavigableString(source))
     # Keep inline emphasis and links with their paragraph when packing sections.
-    for paragraph in root.find_all("p"):
+    for br in root.find_all("br"):
+        br.replace_with(NavigableString("\n"))
+    for paragraph in root.find_all(["p", "blockquote", "li"]):
+        if paragraph.find(["p", "ol", "ul", "pre", "blockquote", "div"]):
+            continue
         if (
             paragraph.parent
             and not paragraph.find_parent(["table", "figure"])
@@ -834,7 +1074,9 @@ def build(html, req, final_url, *, document=False, after_render=False):
             )
             and paragraph.find(True)
         ):
-            paragraph.replace_with(NavigableString(paragraph.get_text()))
+            source = paragraph.get_text()
+            paragraph.clear()
+            paragraph.append(NavigableString(source))
     statuses = {}
     stream = list(
         normalize(root, statuses if soup.find(attrs={"data-status": True}) else None)
@@ -865,6 +1107,12 @@ def build(html, req, final_url, *, document=False, after_render=False):
             ]
         else:
             record = str(node)
+        if (
+            isinstance(node, Tag)
+            and node.name == "table"
+            and node.__dict__.get("linked_notes")
+        ):
+            record.append(node.linked_notes)
         digest.update(json.dumps(record, ensure_ascii=False).encode() + b"\0")
     version = digest.hexdigest()
     prefix = json.dumps([req.url, final_url, scope, version]).encode()
@@ -1013,10 +1261,38 @@ def build(html, req, final_url, *, document=False, after_render=False):
                     if isinstance(c, Tag) and c.name in ("th", "td")
                 ]
                 if len(cells) > 1 and any(c.name == "td" for c in cells):
-                    label = clean(visible(cells[0]))[:40]
-                    if label and not re.fullmatch(r"[\d,.$%() -]+", label):
-                        labels.append(label)
+                    # A rank, flag, or blank spacer can precede the actual row key.
+                    values = [clean(visible(cell)) for cell in cells[:3]]
+                    label = next(
+                        (
+                            v
+                            for v in values
+                            if v and not re.fullmatch(r"[\d,.$%() -]+", v)
+                        ),
+                        "",
+                    )
+                    if values[0].isdigit() and len(values[0]) <= 5 and label:
+                        label = values[0] + " " + label
+                    if label:
+                        labels.append(label[:40])
             piece.row_labels = tuple(labels)
+            piece.summary = any(
+                re.match(
+                    r"^(?:grand total|total|overall|aggregate|subtotal)\b", label, re.I
+                )
+                for label in labels
+            )
+            header_text = " ".join(
+                visible(row)
+                for row in column_headers(
+                    [
+                        r
+                        for r in table.find_all("tr", limit=8)
+                        if r.find_parent("table") is table
+                    ]
+                )
+            )
+            piece.years = frozenset(re.findall(r"\b(?:19|20)\d{2}\b", header_text))
         if totals[name] < 2:
             continue
         seen[name] += 1
@@ -1154,6 +1430,7 @@ async def load_snapshot(req):
                 continue
             if page.status == 403:
                 raise Failure("blocked")
+            extracted(0)
             return Snapshot(
                 [], {}, [Warning(code="login_required", detail="Sign-in required.")]
             )
@@ -1173,14 +1450,23 @@ async def load_snapshot(req):
             except Exception:
                 snap = None
             rendered_warnings = snap.warnings if snap is not None else []
+            if (
+                snap is not None
+                and not snap.pieces
+                and any(w.code == "login_required" for w in static.warnings)
+            ):
+                snap = static
             if snap is None:
                 for warning in static.warnings:
                     if warning.code == "partial":
                         warning.detail = "JavaScript content unavailable."
                 snap = static
-            elif any(w.code == "partial" for w in snap.warnings) and sum(
-                p.info.tokens for p in static.pieces.values()
-            ) > sum(p.info.tokens for p in snap.pieces.values()):
+            elif (
+                not any(w.code == "login_required" for w in snap.warnings)
+                and any(w.code == "partial" for w in snap.warnings)
+            ) and sum(p.info.tokens for p in static.pieces.values()) > sum(
+                p.info.tokens for p in snap.pieces.values()
+            ):
                 snap = static
             # Do not carry the static shell's partial/login warnings into a
             # successful render. Security/status evidence from both DOMs matters.
@@ -1196,6 +1482,7 @@ async def load_snapshot(req):
             and await access.login()
         ):
             continue
+        extracted(len(snap.pieces))
         return snap
 
 

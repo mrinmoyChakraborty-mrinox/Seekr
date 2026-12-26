@@ -12,6 +12,7 @@ from urllib.parse import urljoin
 
 import httpx
 
+from .diagnostics import source_status
 from .schemas import Account, Failure, web_url
 
 # Optional public project URL or operator email, never benchmark credentials.
@@ -155,6 +156,7 @@ class Access:
                     extensions={"sni_hostname": url.raw_host.decode()},
                 ) as response:
                     status = response.status_code
+                    source_status(status)
                     private = (
                         "set-cookie" in response.headers
                         or response.headers.get("vary") == "*"
