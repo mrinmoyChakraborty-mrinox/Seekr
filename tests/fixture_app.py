@@ -1,4 +1,4 @@
-"""Offline wiring only. No production search, extraction, or network."""
+"""Run all three handlers with only upstream search and page fetches mocked."""
 
 from contextlib import asynccontextmanager
 from unittest.mock import patch
@@ -6,9 +6,8 @@ from unittest.mock import patch
 from fastapi import FastAPI
 
 from app.access import Access, Page
+from app.discovery import find
 from app.main import create_app
-from app.outline import inspect_page, load_snapshot
-from app.schemas import FindResponse, OpenResponse
 
 URL = "https://example.org/test"
 HTML = b"<h1>Guide</h1><p>Sample text.</p>"
@@ -19,28 +18,15 @@ async def page(self, url, **kwargs):
     return Page(url, HTML, "text/html")
 
 
-async def find(req):
-    return FindResponse(
-        results=[dict(url=URL, title="Guide", date=None, trust=1, why="Test fixture")]
-    )
-
-
-async def opened(req):
-    piece = (await load_snapshot(req)).lookup(req.slice_id)
-    return OpenResponse(
-        slice_id=piece.info.slice_id,
-        kind=piece.info.kind,
-        content="Sample text.",
-        date=None,
-        warnings=[],
-    )
-
-
 @asynccontextmanager
 async def lifespan(api: FastAPI):
-    with patch.object(Access, "get", page):
+    rows = [dict(url=URL, title="Guide", score=1, content="Test fixture")]
+    with (
+        patch.object(Access, "get", page),
+        patch("app.discovery.public_search", return_value=rows),
+    ):
         yield
 
 
-app = create_app(find, opened, inspect_page)
+app = create_app(find=find)
 app.router.lifespan_context = lifespan
