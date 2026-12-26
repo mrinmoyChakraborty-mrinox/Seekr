@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from .access import Access
+from .publication import publication_date
 from .render import render
 from .schemas import Failure, InspectResponse, Slice, Warning
 
@@ -220,6 +221,7 @@ class Snapshot:
     events: list
     pieces: dict[str, Piece]
     warnings: list[Warning]
+    published_on: str | None = None
 
     def lookup(self, slice_id):
         if slice_id not in self.pieces:
@@ -685,6 +687,7 @@ def strip_chrome(root):
 
 def build(html, req, final_url, *, document=False, after_render=False):
     soup = BeautifulSoup(html, "html.parser")
+    published_on = None if document else publication_date(soup, final_url)
     title = clean(soup.title.get_text(" ", strip=True)) if soup.title else ""
     root = soup.body or soup
     warnings = []
@@ -830,6 +833,8 @@ def build(html, req, final_url, *, document=False, after_render=False):
             and paragraph.find(True)
         ):
             paragraph.replace_with(NavigableString(paragraph.get_text()))
+    stream = list(normalize(root))
+    snapshot = Snapshot(stream, {}, warnings, published_on)
     statuses = {}
     stream = list(
         normalize(root, statuses if soup.find(attrs={"data-status": True}) else None)

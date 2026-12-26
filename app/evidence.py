@@ -28,6 +28,6 @@ async def open_page(req: OpenRequest) -> OpenResponse:
         slice_id=piece.info.slice_id,
         kind=piece.info.kind,
         content=content,
-        date=None,
+        date=snapshot.published_on,
         warnings=snapshot.warnings,
     )
