@@ -410,3 +410,24 @@ def test_snapshot_policy_and_timings(monkeypatch, tmp_path, policy, count):
     assert inspect["ranking_ms"] > 0 and inspect["parse_ms"] > 0
     if count == 1:
         assert opened["cache_hit"]
+
+
+@pytest.mark.parametrize("padding", [0, 380])
+def test_numeric_spans_and_footnotes(inspect_page, padding):
+    html = (
+        "<table><tr><th>Region</th><th>A</th><th>B</th><th>Other</th></tr>"
+        '<tr><td>North</td><td rowspan="2" colspan="2">12345</td><td>19</td></tr>'
+        '<tr><td>South</td><td>27</td></tr>'
+        '<tr><td>West</td><td>42<sup><a href="#fn">1</a></sup></td>'
+        '<td>m<sup>2</sup></td><td>10<sup>3</sup></td></tr>'
+        + '<tr><td>Other district</td><td>78</td><td>2</td><td>5</td></tr>' * padding
+        + '</table><p id="fn">Preliminary</p>'
+    )
+    reply, read = inspect_page(html, "North South West")
+    tables = [item for item in reply["outline"] if item["kind"] == "table"]
+    assert (len(tables) > 1) == bool(padding)
+    text = read(tables[0])
+    assert "North | 12345 |  | 19" in text and text.count("12345") == 1
+    assert "South |  |  | 27" in text
+    assert "West | 42 [1] | m\u00b2 | 10\u00b3" in text
+    assert "Note: Preliminary" in text

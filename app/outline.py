@@ -1077,7 +1077,7 @@ def row_parts(row, budget):
 
 def expand_rowspans(rows):
     """Materialize carried cells before splitting, respecting tbody boundaries."""
-    from .tables import span
+    from .tables import cell_text, numeric_data, span
 
     remaining = 50000
     for _, group in groupby(rows, key=lambda row: id(row.parent)):
@@ -1101,7 +1101,11 @@ def expand_rowspans(rows):
                     col += 1
                 placed[col] = cell
                 if height > 1:
-                    carried[col] = cell, index + height
+                    # Reserve every spanned column without repeating an observation.
+                    carry = cell
+                    if numeric_data(cell, cell_text(cell)):
+                        carry = Tag(name="td", attrs={"colspan": str(width)})
+                    carried[col] = carry, index + height
                 col += width
             clone = Tag(name="tr", attrs=dict(row.attrs))
             for pos, cell in sorted(placed.items()):

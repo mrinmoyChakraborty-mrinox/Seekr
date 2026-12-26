@@ -26,10 +26,42 @@ NUMBER = re.compile(
 )
 
 
+def numeric_data(cell, value):
+    return (
+        cell.name == "td"
+        and not cell.find_parent("thead")
+        and NUMBER.fullmatch(value) is not None
+    )
+
+
+def inline_text(node):
+    if isinstance(node, Tag):
+        return " "
+    text = str(node)
+    if not text.strip().isdigit():
+        return text
+    sup = node.find_parent("sup")
+    link = node.find_parent("a")
+    local = link and link.get("href", "").startswith("#")
+    if sup and sup.get_text(strip=True) == text.strip():
+        if local or sup.get("role") == "doc-noteref" or sup.find("a", href=True) or any(
+            cls in {"footnote", "reference", "noteref"} for cls in sup.get("class", [])
+        ):
+            return f" [{text.strip()}]"
+        # Plain superscripts can be powers or units, not additional digits.
+        return text.translate(str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹"))
+    if link and link.get_text(strip=True) == text.strip() and (
+        link.get("role") == "doc-noteref"
+        or (local and re.match(r"#(?:fn|footnote|cite_note|note)[-_:.]?\d", link["href"], re.I))
+    ):
+        return f" [{text.strip()}]"
+    return text
+
+
 def cell_text(cell):
     table = cell.find_parent("table")
     parts = [
-        " " if isinstance(node, Tag) else str(node)
+        inline_text(node)
         for node in cell.descendants
         if node.find_parent("table") is table
         and (
@@ -71,15 +103,11 @@ def table_lines(table):
                 value = cell_text(cell)
                 # A merged number in a data cell is one observation. Keep
                 # its other grid positions occupied without copying the value.
-                numeric_data = (
-                    cell.name == "td"
-                    and row.parent.name != "thead"
-                    and NUMBER.fullmatch(value) is not None
-                )
+                numeric = numeric_data(cell, value)
                 for slot in range(column, column + width):
-                    values[slot] = "" if numeric_data and slot != column else value
+                    values[slot] = "" if numeric and slot != column else value
                     if height > 1:
-                        carried[slot] = ("" if numeric_data else value, height - 1)
+                        carried[slot] = ("" if numeric else value, height - 1)
                 column += width
             if values:
                 grid.append(values)
