@@ -6,7 +6,7 @@ import re
 import unicodedata
 from datetime import date, datetime
 from email.utils import parsedate_to_datetime
-from urllib.parse import urlsplit, parse_qsl
+from urllib.parse import urlsplit, parse_qsl, unquote
 
 DEFAULTS = dict(
     provider=0.15,
@@ -51,35 +51,77 @@ ROLE_PROFILES = (
 )
 ROLE_TERMS = tuple((set(names.split()), set(evidence.split()))
                    for names, evidence in ROLE_PROFILES)
+ROLE_STOPWORDS = set(
+    "a an the and or of for in on at to from with as by i am my we our is are "
+    "who that work working need needs looking interested".split()
+)
 
 
 def role_terms(role, query_terms):
     description = words(normalize(role or ""))
-    direct, related = set(), set()
+    # Literal role words work even when no specialist profile applies.
+    direct = description - ROLE_STOPWORDS - query_terms
+    related = set()
     for names, evidence in ROLE_TERMS:
-        matches = description & evidence
-        if matches or names & description:
-            direct.update(matches)
+        if description & (names | evidence):
             related.update(evidence)
     # A repeated query term alone cannot establish audience-specific relevance.
-    return direct - query_terms, related - query_terms
+    return direct, related - query_terms
 
 
-def role_strength(profile, fields, tokens, signals):
+# Broader topic terms can describe the same audience in a page heading.
+ROLE_TOPICS = {
+    "event": {"festival", "concert", "conference", "convention", "exhibition"},
+    "education": {"teaching", "school", "classroom"},
+    "healthcare": {"medical", "clinical", "hospital"},
+    "emergency": {"disaster", "crisis", "rescue"},
+}
+
+
+def word_forms(terms):
+    forms = set(terms)
+    for term in terms:
+        if len(term) > 4 and term.endswith("ies"):
+            forms.add(term[:-3] + "y")
+        elif len(term) > 3 and term.endswith("s") and not term.endswith(("ss", "us", "is")):
+            forms.add(term[:-1])
+    return forms
+
+
+def role_strength(profile, fields, tokens, signals, path, query_terms):
     direct, related = profile
-    hits = related & tokens
-    if not hits or not signals["coverage"]:
-        return 0
     if any(signals[k] for k in ("stale", "legacy", "preview", "prerelease",
                                 "wrong_document", "wrong_period", "mismatch",
                                 "copied", "stuffing", "language_mismatch")):
         return 0
+    title = words(fields[0])
+    heading = word_forms(title | words(unquote(path).casefold().replace("_", " ")))
+    query = word_forms(query_terms)
+    audience = word_forms(direct) - query
+    audience |= {topic for topic, members in ROLE_TOPICS.items()
+                 if members & audience and topic not in query}
+    subject = query_terms - ROLE_STOPWORDS - {"what", "which", "when", "where", "how", "why", "who"}
+    evidence = word_forms(tokens)
+    # A path can identify the audience, but the page text must support the query.
+    if (subject and audience & heading
+            and all(word_forms({term}) & evidence for term in subject)):
+        # Two role units (0.24 by default), below the authority signal (0.38).
+        return 2.0
+    matching = (direct | related) & evidence
+    hits = matching | (audience & heading)
+    if not hits or not signals["coverage"]:
+        return 0
     # Distinct evidence beats repetitions. Give explicit needs and headings priority.
     strength = (0.30 * min(len(hits), 3)
-                + 0.25 * bool(hits & words(fields[0]))
+                + 0.25 * bool(hits & heading)
                 + 0.25 * bool(hits & direct))
     primary = signals["authority"] or signals["primary"] or signals["documentation"]
-    return min(1.0 if primary else 0.35, strength)
+    # Allow a clear literal match to separate otherwise similar pages.
+    # Inferred profile terms alone retain the lower non-primary cap.
+    literal = hits & direct
+    strong_match = len(literal) >= 2 or bool(literal & heading)
+    cap = 0.75 if strong_match else 0.35
+    return min(1.0 if primary else cap, strength)
 
 
 def weights():
@@ -145,11 +187,12 @@ def parsed(value):
 
 
 def query_date(query):
-    match = re.search(rf"\b(?:as of|in force on|effective|on|at|by)\s+({DATE_TEXT})\b", query)
-    if match:
-        return calendar_day(match[1], month_start=True)
-    dates = DATE_PATTERN.findall(query)
-    return calendar_day(dates[0], month_start=True) if len(dates) == 1 else None
+    # A balance sheet "as of" date describes the accounts, not publication.
+    match = re.search(rf"\b(?:as of|in (?:force|effect) on)\s+({DATE_TEXT})\b", query)
+    if (match and match[0].startswith("as of") and FINANCIAL.search(query)
+            and not re.search(r"\b(?:policy|regulation|law|rule|in effect|in force)\b", query)):
+        return None
+    return calendar_day(match[1], month_start=True) if match else None
 
 
 def publication(row):
@@ -227,6 +270,11 @@ VERSION = re.compile(r"\b(?:v(?:ersion)?\s*(\d+(?:\.\d+)*)|(\d+(?:\.\d+)+))\b")
 YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
 DOCS = {"docs", "documentation", "manual", "reference", "howto"}
 ANNUAL = re.compile(r"\b(?:annual report|10[- ]?k)\b")
+FINANCIAL = re.compile(
+    r"\b(?:annual reports?|quarterly reports?|(?:10[- ]?[kq]|20[- ]?f|8[- ]?k)|"
+    r"fiscal year|fy\s*\d{4}|balance sheets?|financial (?:statements?|reports?|filings?)|"
+    r"sec filings?|income statements?|cash flows?)\b"
+)
 PLAN = re.compile(
     r"\b(?:(?:investment|pension|savings|retirement|benefit) plan|11-k)\b"
 )
@@ -505,6 +553,8 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
     doc_query = bool(terms & DOCS)
     subjects = {t for t in terms - GENERIC if t.isalpha() and len(t) >= 3}
     ranked = []
+    authoritative = set()
+    role_gains = {}
     snippets = {}
     # Mirrors participate in the same release comparison.
     newest = ()
@@ -551,11 +601,15 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
         end = parsed(row.get("expires") or row.get("effective_until"))
         if trace is not None:
             trace[index]["status"] = "outside date window"
-        if (published and published > today) or (start or published or cutoff) > cutoff or (end and end < cutoff):
+        if published and published > today:
+            continue
+        if target and ((start or published or target) > target or (end and end < target)):
             continue
         if days and (not published or (today - published).days > days):
             continue
-        age = (cutoff - (start or published or cutoff)).days
+        if not target:
+            inactive = inactive or bool((start and start > today) or (end and end < today))
+        age = max(0, (cutoff - (start or published or cutoff)).days)
         host, path = key[1], key[3].casefold()
         labels = host.split(".")
         # Ignore arbitrary leading subdomains and public suffix-like labels.
@@ -669,7 +723,14 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
             if weak:
                 signals["preview" if release_query else "copied"] = True
         if role and not listing(key):
-            signals["role"] = role_strength(audience, fields, tokens, signals)
+            signals["role"] = role_strength(audience, fields, tokens, signals, path, terms)
+            if signals["authority"] and not any(signals[k] for k in (
+                "wrong_period", "mismatch", "stale", "legacy", "preview",
+                "prerelease", "copied", "language_mismatch"
+            )):
+                authoritative.add(index)
+            elif signals["role"] and not (signals["documentation"] or signals["primary"]):
+                role_gains[index] = w["role"] * signals["role"]
         score = sum(w[k] * v for k, v in signals.items())
         if needs and score > 0 and not listing(key) and not any(
             signals[k] for k in ("copied", "stale", "legacy", "preview", "language_mismatch",
@@ -778,6 +839,16 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
         for i, (score, key, result, mark, index) in enumerate(ranked):
             if effective_dates.get(index) == latest:
                 score += w["period"]
+                result["trust"] = round(min(1, max(0, score / ceiling)), 4)
+                ranked[i] = (score, key, result, mark, index)
+
+    # Audience fit alone must not reverse a stronger, relevant authority.
+    if authoritative and role_gains:
+        leader = max((score for score, _, _, _, idx in ranked if idx in authoritative),
+                     default=0)
+        for i, (score, key, result, mark, index) in enumerate(ranked):
+            if index in role_gains and score - role_gains[index] < leader <= score and leader > 0:
+                score = math.nextafter(leader, -math.inf)
                 result["trust"] = round(min(1, max(0, score / ceiling)), 4)
                 ranked[i] = (score, key, result, mark, index)
 

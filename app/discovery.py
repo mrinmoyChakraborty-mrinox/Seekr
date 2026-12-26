@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 from dotenv import dotenv_values
 
 from .access import SITE, Access, origin, parse
-from .ranking import ANNUAL, DOCS, ROLE_TERMS, evidence_needs, history_intent, identity, listing, normalize, rank, words
+from .ranking import ANNUAL, DOCS, FINANCIAL, ROLE_TERMS, evidence_needs, history_intent, identity, listing, normalize, rank, role_terms, words
 from .schemas import Failure, FindRequest, FindResponse
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -289,6 +289,27 @@ def primary_reason(entry, query):
     return None
 
 
+def search_depth(query, days):
+    """Classify the original question before a focused search drops context."""
+    q = query.casefold()
+    if days or FINANCIAL.search(q) or evidence_needs(q):
+        return "advanced"
+    if re.search(
+        r"\b(?:judge?ments?|court opinions?|majority opinions?|court rulings?|"
+        r"case law|v\. |vs\. |release notes?|changelogs?|stable releases?|"
+        r"release candidates?|software releases?|release announcements?)\b",
+        q,
+    ):
+        return "advanced"
+    if re.search(r"\b(?:release[ds]?|versions?)\b", q) and re.search(
+        r"\b(?:latest|first|initial|stable|major|previous|when|before|as of|\d+\.\d+)\b", q
+    ):
+        return "advanced"
+    if re.search(r"\b(?:who|what|which|where|when|how)\b.+\band (?:who|what|which|where|when|how)\b", q):
+        return "advanced"
+    return "basic"
+
+
 def focused_searches(query):
     """Return a pair of complementary public searches, or keep the baseline."""
     terms = words(query)
@@ -322,6 +343,27 @@ ROLE_FOCUS = (
     "security architecture isolation vulnerabilities",
     "scalability availability service features",
 )
+
+
+def with_role_terms(query, role, planned):
+    if not role:
+        return planned
+    description = normalize(role).casefold()
+    # Built-in professions already have focused hints and a standard rewrite.
+    role_words = words(description)
+    if any(role_words & names for names, _ in ROLE_TERMS):
+        return planned
+    # Reject sensitive input before tokenization can strip its delimiters.
+    if re.search(r"[@%=]|://|\w\.\w|\btvly-|\b(?:password|cookie|authorization|"
+                 r"api[_ -]?key|bearer|token|secret)\b", description):
+        return planned
+    base = planned or query
+    direct, _ = role_terms(description, words(base))
+    additions = dict.fromkeys(t for t in re.findall(r"\w+", description)
+                              if t in direct and t.isalpha() and len(t) <= 40)
+    if not additions:
+        return planned
+    return base + " " + " ".join(list(additions)[:10])
 
 
 def missing_role_search(query, role, results):
@@ -392,7 +434,7 @@ def complementary_search(query, role, planned, results):
 
 
 def rewrite(query, role):
-    # Append fixed intent hints only. Never interpolate user-supplied role text.
+    # Fallback when no focused follow-up was selected.
     terms = words(query)
     if ANNUAL.search(query.casefold()):
         hint = "official investor relations filings"
@@ -501,9 +543,9 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
         raise Failure("blocked")
     enabled = os.getenv("FIND_REWRITE", "1").strip().lower() not in {"0", "false", "off", "no"}
     first_query, followup = focused_searches(query) if enabled else (query, None)
-    depth = "advanced" if days else "basic"
+    depth = search_depth(query, days)
     rows, retried = await initial_search(first_query, depth, deadline)
-    trace = {} if diagnostic is not None else None
+    trace = {}
     candidates, first, primary = await asyncio.to_thread(first_pass, rows, query, req.role, days, trace)
     if diagnostic is not None:
         diagnostic["scores"] = [dict(url=row["url"], **trace[i]) for i, row in enumerate(candidates)]
@@ -519,8 +561,16 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
                           for r in first.results)
         if covered:
             followup = None
-    if enabled and not retried:
+    # Require both signals on the same result, not a role hit on a secondary page.
+    role_satisfied = bool(primary and req.role and any(
+        entry.get("parts", {}).get("role", 0) > 0 and primary_reason(entry, query)
+        for entry in trace.values()
+    ))
+    if role_satisfied:
+        followup = None
+    elif enabled and not retried:
         followup = complementary_search(query, req.role, followup, first.results)
+        followup = with_role_terms(query, req.role, followup)
     # C09 and C12 share a single extra provider call per request.
     skip = ("retry used" if retried else "disabled" if not enabled else "primary found" if primary and not followup else
             "insufficient time" if deadline - monotonic() < 2 else None)
