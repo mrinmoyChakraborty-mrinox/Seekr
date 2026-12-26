@@ -233,3 +233,18 @@ def test_weaker_other_site_cannot_displace_stronger_results():
     results = rank([weak, *reversed(strong)], "Transit fares")
     assert [r["url"] for r in results] == [r["url"] for r in strong + [weak]]
     assert all(a["trust"] > b["trust"] for a, b in zip(results, results[1:]))
+
+
+def test_language_locale_preserves_translated_alternative():
+    translated = page("docs.nuvra.test/pa/guide", "Nuvra usage guide", score=1)
+    original = page("docs.nuvra.test/guide", "Nuvra usage guide", score=.6)
+    results = rank([translated, original], "Nuvra usage guide")
+    assert [r["url"] for r in results] == [original["url"], translated["url"]]
+
+
+def test_language_script_without_locale():
+    english = page("archive.test/a", "Nuvra guide", "Using the command line")
+    bengali = page("archive.test/b", "Nuvra \u09ac\u09cd\u09af\u09ac\u09b9\u09be\u09b0",
+                   "\u09b8\u09b9\u099c \u09a8\u09bf\u09b0\u09cd\u09a6\u09c7\u09b6\u09bf\u0995\u09be")
+    wins("Nuvra", english, bengali)
+    wins("\u09b8\u09b9\u099c \u09a8\u09bf\u09b0\u09cd\u09a6\u09c7\u09b6\u09bf\u0995\u09be", bengali, english)

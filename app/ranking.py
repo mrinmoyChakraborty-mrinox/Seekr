@@ -1,4 +1,5 @@
 import json
+from collections import Counter
 import math
 import os
 import re
@@ -29,6 +30,7 @@ DEFAULTS = dict(
     period=0.38,
     wrong_period=-0.80,
     stuffing=-0.28,
+    language_mismatch=-0.30,
 )
 ROLES = {
     "finance": "pricing cost fees billing budget",
@@ -201,11 +203,58 @@ def duplicate(mark, kept):
     )
 
 
+# Only infer a locale where the script is reasonably predictable.
+# Ambiguous or absent signals are neutral, never exclusion criteria.
+SCRIPT_CODES = {
+    script: codes.split()
+    for script, codes in {
+        "LATIN": "en fr de es pt it nl sv da fi no pl tr vi id ms ro cs hu",
+        "GURMUKHI": "pa", "BENGALI": "bn as", "DEVANAGARI": "hi mr ne",
+        "TAMIL": "ta", "TELUGU": "te", "GUJARATI": "gu", "KANNADA": "kn",
+        "MALAYALAM": "ml", "THAI": "th", "GREEK": "el", "HEBREW": "he",
+        "ARABIC": "ar fa ur", "CYRILLIC": "ru uk bg be mk",
+        "CJK": "zh ja", "HIRAGANA": "ja", "KATAKANA": "ja", "HANGUL": "ko",
+    }.items()
+}
+KNOWN_CODES = {code for codes in SCRIPT_CODES.values() for code in codes}
+
+
+def dominant_script(text):
+    counts = Counter(unicodedata.name(c, "").split(" ", 1)[0]
+                     for c in text[:600] if c.isalpha())
+    if counts:
+        script, n = counts.most_common(1)[0]
+        if script in SCRIPT_CODES and n >= 3 and n > sum(counts.values()) / 2:
+            return script
+    return None
+
+
+def language_mismatch(script, key, fields):
+    if not script:
+        return 0
+    host, path = key[1], key[3].casefold()
+    hints = [value.lower() for name, value in key[4] if name.lower() in {"lang", "locale", "language"}]
+    hints.append(path.strip("/").split("/", 1)[0])
+    if host.count(".") >= 2:
+        hints.append(host.split(".")[0])
+    for hint in hints:
+        code = re.split("[-_]", hint)[0]
+        if code in KNOWN_CODES and re.fullmatch(r"[a-z]{2}(?:[-_][a-z]{2,4}){0,2}", hint):
+            if code not in SCRIPT_CODES[script]:
+                return 1
+            break
+    # A translated title may retain Latin product names and code examples.
+    samples = [dominant_script(field) for field in fields]
+    return sum(bool(sample and not set(SCRIPT_CODES[script]).intersection(SCRIPT_CODES[sample]))
+               for sample in samples) / 2
+
+
 def rank(rows, query, role=None, days=None, today=None):
     today = today or date.today()
     w = weights()
     q = normalize(query).casefold()
     terms = words(q)
+    query_script = dominant_script(q)
     phrases = re.findall(r'"([^"]+)"', q) or [q]
     audience = words(role or "")
     for name, hints in ROLES.items():
@@ -325,6 +374,7 @@ def rank(rows, query, role=None, days=None, today=None):
         )
 
         signals = dict(
+            language_mismatch=language_mismatch(query_script, key, fields),
             provider=min(1, max(0, float(row.get("score") or 0))),
             coverage=len(terms & tokens) / max(1, len(terms)),
             exact=all(
