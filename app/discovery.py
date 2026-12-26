@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 from dotenv import dotenv_values
 
 from .access import SITE, Access, origin, parse
-from .ranking import ANNUAL, DOCS, identity, normalize, rank, words
+from .ranking import ANNUAL, DOCS, history_intent, identity, normalize, rank, words
 from .schemas import Failure, FindRequest, FindResponse
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -289,6 +289,33 @@ def primary_reason(entry, query):
     return None
 
 
+def focused_searches(query):
+    """Return a pair of complementary public searches, or keep the baseline."""
+    terms = words(query)
+    if ANNUAL.search(query.casefold()):
+        return query, None
+    notes = bool(re.search(r"\brelease notes?\b|\bchangelog\b", query, re.I))
+    history = history_intent(terms) and bool(terms & {"born", "birth"})
+    if not (notes or history):
+        return query, None
+    # Preserve quoted spans and identifiers, including punctuation in versions.
+    tokens = re.findall(r'"[^"]*"|\S+', query.rstrip("?"))
+    filler = set("what who which is are was were where when how does did can i find its that person".split())
+    focus = [t for t in tokens if t.lower() not in filler and t not in {"the", "and"}]
+    if notes:
+        base = " ".join(t for t in focus if t.lower() not in {"release", "notes", "note", "changelog"})
+        if not base:
+            return query, None
+        manual = base + " official release notes"
+        if terms & {"latest", "current", "stable", "newest", "version"}:
+            return base + " official release", manual
+        return manual, None
+    base = " ".join(t for t in focus if t.lower() not in {"born", "birth"})
+    if not base:
+        return query, None
+    return base + " history archives", base + " biography date of birth"
+
+
 def rewrite(query, role):
     # Append fixed intent hints only. Never interpolate user-supplied role text.
     terms = words(query)
@@ -304,11 +331,11 @@ def rewrite(query, role):
     return query + " " + " ".join(additions) if additions else query
 
 
-def ranked_response(candidates, query, role, days, trace=None):
+def ranked_response(candidates, query, role, days, trace=None, *, public=False):
     started = perf_counter()
     if trace is None:
         trace = {}
-    results = rank(candidates, query, role, days, trace=trace)
+    results = rank(candidates, query, role, days, trace=trace, public=public)
     counts = Counter(entry["status"] for entry in trace.values())
     metrics("rank", started, valid=len(candidates), duplicates=counts["duplicate"],
             date_filtered=counts["outside date window"], irrelevant=counts["no relevance"],
@@ -324,7 +351,7 @@ def first_pass(rows, query, role, days, trace=None):
     candidates = safe_candidates(rows)
     if trace is None:
         trace = {}
-    response = ranked_response(candidates, query, role, days, trace)
+    response = ranked_response(candidates, query, role, days, trace, public=True)
     qualifying = [(int(entry["status"].split()[1]), candidates[i]["url"], reason)
                   for i, entry in trace.items() if (reason := primary_reason(entry, query))]
     return candidates, response, min(qualifying, default=None)
@@ -397,24 +424,35 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
         return await asyncio.to_thread(ranked_response, safe_candidates(rows), query, req.role, days)
     if req.account is not None:
         raise Failure("blocked")
-    depth = "advanced" if days or len(query.split()) >= 9 or '"' in query else "basic"
-    rows, retried = await initial_search(query, depth, deadline)
+    enabled = os.getenv("FIND_REWRITE", "1").strip().lower() not in {"0", "false", "off", "no"}
+    first_query, followup = focused_searches(query) if enabled else (query, None)
+    depth = "advanced" if days else "basic"
+    rows, retried = await initial_search(first_query, depth, deadline)
     trace = {} if diagnostic is not None else None
     candidates, first, primary = await asyncio.to_thread(first_pass, rows, query, req.role, days, trace)
-    enabled = os.getenv("FIND_REWRITE", "1").strip().lower() not in {"0", "false", "off", "no"}
     if diagnostic is not None:
         diagnostic["scores"] = [dict(url=row["url"], **trace[i]) for i, row in enumerate(candidates)]
         diagnostic["primary"] = primary
         diagnostic["first"] = [r.get("url") for r in rows if isinstance(r, dict)]
+    if primary and followup:
+        # A direct answer to both parts makes another call unnecessary.
+        evidence = " ".join(r.title + " " + r.why for r in first.results).casefold()
+        if "biography" in followup:
+            covered = re.search(r"\b(?:born|birth)\b.{0,40}\b\d{4}\b", evidence)
+        else:
+            covered = any(re.search(r"release notes|changelog|what.s new", r.title, re.I)
+                          for r in first.results)
+        if covered:
+            followup = None
     # C09 and C12 share a single extra provider call per request.
-    skip = ("retry used" if retried else "disabled" if not enabled else "primary found" if primary else
+    skip = ("retry used" if retried else "disabled" if not enabled else "primary found" if primary and not followup else
             "insufficient time" if deadline - monotonic() < 2 else None)
     if skip:
         if diagnostic is not None:
             diagnostic["decision"] = skip
         return first
-    alternative = rewrite(query, req.role)
-    if alternative == query:
+    alternative = followup or rewrite(first_query, req.role)
+    if alternative == first_query:
         if diagnostic is not None:
             diagnostic["decision"] = "no change to query"
         return first
@@ -430,7 +468,7 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
             if not additions:
                 return first
             combined = candidates + additions
-            merged = await asyncio.to_thread(ranked_response, combined, query, req.role, days, trace=trace)
+            merged = await asyncio.to_thread(ranked_response, combined, query, req.role, days, trace=trace, public=True)
             if diagnostic is not None:
                 diagnostic["scores"] = [dict(url=row["url"], **trace[i]) for i, row in enumerate(combined)]
             return merged if merged.results else first

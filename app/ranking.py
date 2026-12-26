@@ -254,11 +254,44 @@ def language_mismatch(script, key, fields):
                for sample in samples) / 2
 
 
-def rank(rows, query, role=None, days=None, today=None, *, trace=None):
+def history_intent(terms):
+    return bool(terms & {"history", "historical", "biography", "born", "designed",
+                         "invented", "founded", "architect", "designer"})
+
+
+def public_identity(key, title):
+    # Comparison only. Return the original provider URL, including signatures.
+    params = key[4]
+    if not title or any(k.lower() in {"signature", "sig", "token", "expires"}
+                        or k.lower().endswith("-signature") for k, _ in params):
+        return key
+    retained = tuple((k, v) for k, v in params if k.lower() not in {"hl", "pubdate", "pstoreid"})
+    return (*key[:4], retained)
+
+
+def public_evidence(history, release, text, title, path, context, tokens):
+    if history:
+        institutional = context & {"museum", "archives", "archive", "library", "heritage",
+                                   "edu", "gov", "ac", "encyclopedia", "wiki", "university"}
+        reference = tokens & {"encyclopedia", "archive", "archives", "museum", "biography",
+                              "university", "historical", "heritage", "library"}
+        social = bool(re.search(r"/(?:reels?|shorts|posts|status|groups|watch|videos?|@[^/]+)(?:/|$)", path)
+                      or re.search(r"\b(?:likes|followers|shares|comments|subscribe|repost)\b", text))
+        return bool(institutional or reference), social
+    if release:
+        notes = bool(re.search(r"release[ -]?notes?|changelog|what.s new", title)
+                     or re.search(r"release[-_]?notes|changelog|whatsnew", path))
+        return notes, bool(PRE.search(title + " " + path))
+    return False, False
+
+
+def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=False):
     today = today or date.today()
     w = weights()
     q = normalize(query).casefold()
     terms = words(q)
+    history = public and history_intent(terms) and not ANNUAL.search(q)
+    release_query = public and "release" in terms and bool(terms & {"notes", "stable", "latest"})
     query_script = dominant_script(q)
     phrases = re.findall(r'"([^"]+)"', q) or [q]
     audience = words(role or "")
@@ -298,6 +331,7 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None):
             if query_script and not language_mismatch(query_script, key, (row.get("title") or "", "")):
                 newest_local = max(newest_local, release)
     doc_groups = {}
+    variants = {}
     for index, row in enumerate(rows):
         if trace is not None:
             trace[index] = {"status": "invalid URL"}
@@ -435,6 +469,13 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None):
             version=matched,
             mismatch=bool(requested and found and not matched),
         )
+        if topical and (history or release_query):
+            evidence_match, weak = public_evidence(
+                history, release_query, text, fields[0], path, context, tokens)
+            if evidence_match:
+                signals["document"] = True
+            if weak:
+                signals["preview" if release_query else "copied"] = True
         score = sum(w[k] * v for k, v in signals.items())
         if trace is not None:
             trace[index] = dict(status="no relevance", base=score,
@@ -478,7 +519,17 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None):
             elif query_script and any(dominant_script(f) == query_script for f in fields):
                 group = "current_match"
         doc_groups[index] = group
-        ranked.append((score, key, result, fingerprint(host, fields), index))
+        mark = fingerprint(host, fields)
+        if public:
+            canonical = public_identity(key, fields[0])
+            variants[index] = (canonical, fields[0])
+            if mark and canonical[4]:
+                # Separate versions, filters, record IDs and signed URLs.
+                mark = ((host, canonical[4]), mark[1], mark[2])
+            elif history and mark:
+                # Compare syndicated historical passages across hosts.
+                mark = ("", mark[1], mark[2])
+        ranked.append((score, key, result, mark, index))
 
     # Keep current documentation ahead of outdated copies, then prefer the
     # query language among current copies. Never penalize a missing alternative.
@@ -507,12 +558,13 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None):
                                 adjustment=score-trace[index]["base"], score=score,
                                 trust=result["trust"])
     seen = set()
+    seen_variants = set()
     output = []
     kept = []
     for _, key, item, mark, index in sorted(ranked, key=lambda x: x[0], reverse=True):
         if len(output) == 10:
             break
-        if key in seen or duplicate(mark, kept):
+        if key in seen or (public and variants[index] in seen_variants) or duplicate(mark, kept):
             if trace is not None:
                 trace[index]["status"] = "duplicate"
             continue
@@ -521,6 +573,8 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None):
                 trace[index]["status"] = "byte limit"
             continue
         seen.add(key)
+        if public:
+            seen_variants.add(variants[index])
         if mark:
             kept.append(mark)
         output.append(item)
