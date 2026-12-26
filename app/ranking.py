@@ -145,11 +145,12 @@ def parsed(value):
 
 
 def query_date(query):
-    match = re.search(rf"\b(?:as of|in force on|effective|on|at|by)\s+({DATE_TEXT})\b", query)
-    if match:
-        return calendar_day(match[1], month_start=True)
-    dates = DATE_PATTERN.findall(query)
-    return calendar_day(dates[0], month_start=True) if len(dates) == 1 else None
+    # A balance sheet "as of" date describes the accounts, not publication.
+    match = re.search(rf"\b(?:as of|in (?:force|effect) on)\s+({DATE_TEXT})\b", query)
+    if (match and match[0].startswith("as of") and FINANCIAL.search(query)
+            and not re.search(r"\b(?:policy|regulation|law|rule|in effect|in force)\b", query)):
+        return None
+    return calendar_day(match[1], month_start=True) if match else None
 
 
 def publication(row):
@@ -227,6 +228,11 @@ VERSION = re.compile(r"\b(?:v(?:ersion)?\s*(\d+(?:\.\d+)*)|(\d+(?:\.\d+)+))\b")
 YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
 DOCS = {"docs", "documentation", "manual", "reference", "howto"}
 ANNUAL = re.compile(r"\b(?:annual report|10[- ]?k)\b")
+FINANCIAL = re.compile(
+    r"\b(?:annual reports?|quarterly reports?|(?:10[- ]?[kq]|20[- ]?f|8[- ]?k)|"
+    r"fiscal year|fy\s*\d{4}|balance sheets?|financial (?:statements?|reports?|filings?)|"
+    r"sec filings?|income statements?|cash flows?)\b"
+)
 PLAN = re.compile(
     r"\b(?:(?:investment|pension|savings|retirement|benefit) plan|11-k)\b"
 )
@@ -551,11 +557,15 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
         end = parsed(row.get("expires") or row.get("effective_until"))
         if trace is not None:
             trace[index]["status"] = "outside date window"
-        if (published and published > today) or (start or published or cutoff) > cutoff or (end and end < cutoff):
+        if published and published > today:
+            continue
+        if target and ((start or published or target) > target or (end and end < target)):
             continue
         if days and (not published or (today - published).days > days):
             continue
-        age = (cutoff - (start or published or cutoff)).days
+        if not target:
+            inactive = inactive or bool((start and start > today) or (end and end < today))
+        age = max(0, (cutoff - (start or published or cutoff)).days)
         host, path = key[1], key[3].casefold()
         labels = host.split(".")
         # Ignore arbitrary leading subdomains and public suffix-like labels.

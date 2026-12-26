@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 from dotenv import dotenv_values
 
 from .access import SITE, Access, origin, parse
-from .ranking import ANNUAL, DOCS, ROLE_TERMS, evidence_needs, history_intent, identity, listing, normalize, rank, words
+from .ranking import ANNUAL, DOCS, FINANCIAL, ROLE_TERMS, evidence_needs, history_intent, identity, listing, normalize, rank, words
 from .schemas import Failure, FindRequest, FindResponse
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -289,6 +289,27 @@ def primary_reason(entry, query):
     return None
 
 
+def search_depth(query, days):
+    """Classify the original question before a focused search drops context."""
+    q = query.casefold()
+    if days or FINANCIAL.search(q) or evidence_needs(q):
+        return "advanced"
+    if re.search(
+        r"\b(?:judge?ments?|court opinions?|majority opinions?|court rulings?|"
+        r"case law|v\. |vs\. |release notes?|changelogs?|stable releases?|"
+        r"release candidates?|software releases?|release announcements?)\b",
+        q,
+    ):
+        return "advanced"
+    if re.search(r"\b(?:release[ds]?|versions?)\b", q) and re.search(
+        r"\b(?:latest|first|initial|stable|major|previous|when|before|as of|\d+\.\d+)\b", q
+    ):
+        return "advanced"
+    if re.search(r"\b(?:who|what|which|where|when|how)\b.+\band (?:who|what|which|where|when|how)\b", q):
+        return "advanced"
+    return "basic"
+
+
 def focused_searches(query):
     """Return a pair of complementary public searches, or keep the baseline."""
     terms = words(query)
@@ -501,7 +522,7 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
         raise Failure("blocked")
     enabled = os.getenv("FIND_REWRITE", "1").strip().lower() not in {"0", "false", "off", "no"}
     first_query, followup = focused_searches(query) if enabled else (query, None)
-    depth = "advanced" if days else "basic"
+    depth = search_depth(query, days)
     rows, retried = await initial_search(first_query, depth, deadline)
     trace = {} if diagnostic is not None else None
     candidates, first, primary = await asyncio.to_thread(first_pass, rows, query, req.role, days, trace)
