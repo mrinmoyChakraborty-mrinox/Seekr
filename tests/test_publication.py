@@ -89,3 +89,22 @@ def test_open_returns_date_without_changing_slice_id(monkeypatch):
             "date": "2024-02-29",
             "warnings": [],
         }
+
+
+@pytest.mark.parametrize("attr", ["hidden", 'aria-hidden="true"', 'style="display: none !important"'])
+def test_hidden_body_dates_do_not_override_structured_publisher_metadata(attr):
+    from bs4 import BeautifulSoup
+
+    from app.publication import publication_date
+
+    body = (
+        f'<main><div {attr}><p>Published: 2021-01-01</p>'
+        '<time itemprop="datePublished" datetime="2022-02-02"></time></div>'
+        f'<p><span {attr}>Published:</span> <time datetime="2023-03-03"></time></p>'
+        f'<p>Published: <span {attr}>2020-01-01</span></p></main>'
+    )
+    soup = BeautifulSoup(body, "html.parser")
+    assert publication_date(soup, URL) is None
+    structured = '<script type="application/ld+json">{"datePublished":"2025-04-05"}</script>'
+    soup = BeautifulSoup(f"<html><head>{structured}</head><body>{body}</body></html>", "html.parser")
+    assert publication_date(soup, URL) == "2025-04-05"
