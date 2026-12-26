@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 
 from .discovery import find as find_handler
+from .evidence import open_page as open_handler
 from .find import make_router, router
 from .outline import inspect_page as inspect_handler
 from .responses import invalid, invoke
@@ -24,7 +25,7 @@ Inspect = Callable[[InspectRequest], Awaitable[InspectResponse]]
 
 def create_app(
     find: Find | None = None,
-    open_slice: Open | None = None,
+    open_slice: Open | None = open_handler,
     inspect_page: Inspect | None = inspect_handler,
 ):
     api = FastAPI(redirect_slashes=False, title="ContextLens")
