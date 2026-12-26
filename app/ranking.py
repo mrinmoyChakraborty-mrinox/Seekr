@@ -397,7 +397,7 @@ def public_identity(key, title):
     if not title or any(k.lower() in {"signature", "sig", "token", "expires"}
                         or k.lower().endswith("-signature") for k, _ in params):
         return key
-    retained = tuple((k, v) for k, v in params if k.lower() not in {"hl", "pubdate", "pstoreid"})
+    retained = tuple((k, v) for k, v in params if k.lower() not in {"hl", "pubdate", "pstoreid", "refer"})
     return (*key[:4], retained)
 
 
@@ -417,11 +417,50 @@ def public_evidence(history, release, text, title, path, context, tokens):
     return False, False
 
 
+def evidence_needs(query):
+    """Only diversify questions with distinct, recognizable evidence needs."""
+    if ANNUAL.search(query):
+        return {}
+    patterns = {
+        "release": r"\b(?:latest|stable|current)\b",
+        "notes": r"\b(?:release[ -]notes?|changelog|what.s new)\b",
+        "creator": r"\b(?:designed|designer|architect|invented|inventor|founded|created|written)\b",
+        "birth": r"\b(?:born|birth|biography)\b",
+        "event": r"\b(?:opened|opening|inaugurated|established|completed|launched)\b",
+        "cost": r"\b(?:billing|pricing|costs?|fees)\b",
+        "limits": r"\b(?:limits|quotas|memory|cpu)\b",
+        "security": r"\b(?:isolation|vulnerabilities|security|encryption)\b",
+    }
+    needs = {name: pattern for name, pattern in patterns.items() if re.search(pattern, query)}
+    if "notes" not in needs:
+        needs.pop("release", None)
+    return needs if len(needs) > 1 else {}
+
+
+def evidence_order(ranked, coverage):
+    ordered = sorted(ranked, key=lambda row: (listing(row[1]), -row[0]))
+    if not ordered or not coverage:
+        return ordered
+    # Keep the best result. Only promote a source that adds missing evidence.
+    selected = [ordered.pop(0)]
+    covered = set(coverage.get(selected[0][4], ()))
+    while ordered and len(selected) < 5:
+        pos = next((i for i, row in enumerate(ordered)
+                    if coverage.get(row[4], set()) - covered), None)
+        if pos is None:
+            break
+        selected.append(ordered.pop(pos))
+        covered.update(coverage[selected[-1][4]])
+    return selected + ordered
+
+
 def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=False):
     today = today or date.today()
     w = weights()
     q = normalize(query).casefold()
     terms = words(q)
+    needs = evidence_needs(q) if public else {}
+    coverage = {}
     history = public and history_intent(terms) and not ANNUAL.search(q)
     release_query = public and "release" in terms and bool(terms & {"notes", "stable", "latest"})
     query_script = dominant_script(q)
@@ -601,6 +640,23 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
         if role and not listing(key):
             signals["role"] = role_strength(audience, fields, tokens, signals)
         score = sum(w[k] * v for k, v in signals.items())
+        if needs and score > 0 and not listing(key) and not any(
+            signals[k] for k in ("copied", "stale", "legacy", "preview", "language_mismatch",
+                                 "stuffing", "wrong_period", "mismatch", "prerelease")
+        ):
+            entity = row.get("_linked_name")
+            linked = bool(entity and entity.casefold() in text)
+            anchors = subjects - {"who", "what", "which", "when", "where", "was", "that",
+                                  "person", "its", "stable", "release", "notes"}
+            anchors = {a for a in anchors if not any(re.search(p, a) for p in needs.values())}
+            if linked or named or anchors & (tokens | words(host)):
+                matches = {k for k, pattern in needs.items() if re.search(pattern, text)}
+                if "birth" in matches and not (linked or YEAR.search(text)):
+                    matches.discard("birth")
+                if "notes" in matches and not re.search(needs["notes"], fields[0] + " " + path):
+                    matches.discard("notes")
+                if matches:
+                    coverage[index] = matches
         if trace is not None:
             trace[index] = dict(status="no relevance", base=score,
                                 locale=locale_hint(key),
@@ -649,6 +705,8 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
         if public:
             canonical = public_identity(key, fields[0])
             variants[index] = (canonical, fields[0])
+            if any(k.lower() == "refer" for k, _ in key[4]) and canonical != key:
+                key = (*key[:4], tuple((k, v) for k, v in key[4] if k.lower() != "refer"))
             if mark and canonical[4]:
                 # Separate versions, filters, record IDs and signed URLs.
                 mark = ((host, canonical[4]), mark[1], mark[2])
@@ -701,7 +759,7 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
     seen_variants = set()
     output = []
     kept = []
-    for _, key, item, mark, index in sorted(ranked, key=lambda x: (listing(x[1]), -x[0])):
+    for _, key, item, mark, index in evidence_order(ranked, coverage):
         if len(output) == 10:
             break
         if key in seen or (public and variants[index] in seen_variants) or duplicate(mark, kept):

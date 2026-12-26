@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 from dotenv import dotenv_values
 
 from .access import SITE, Access, origin, parse
-from .ranking import ANNUAL, DOCS, history_intent, identity, listing, normalize, rank, words
+from .ranking import ANNUAL, DOCS, ROLE_TERMS, evidence_needs, history_intent, identity, listing, normalize, rank, words
 from .schemas import Failure, FindRequest, FindResponse
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -316,6 +316,81 @@ def focused_searches(query):
     return base + " history archives", base + " biography date of birth"
 
 
+ROLE_FOCUS = (
+    "pricing billing included usage",
+    "runtime limits CPU memory",
+    "security architecture isolation vulnerabilities",
+    "scalability availability service features",
+)
+
+
+def missing_role_search(query, role, results):
+    terms = words(query)
+    if (not role or ANNUAL.search(query.casefold()) or history_intent(terms)
+            or not terms & {"plan", "plans", "hosting", "cloud", "service", "platform", "subscription"}):
+        return None
+    description = words(role)
+    choices = [(len(description & names) * 2 + len(description & evidence), hint)
+               for (names, evidence), hint in zip(ROLE_TERMS, ROLE_FOCUS)]
+    strength, hint = max(choices, key=lambda item: item[0])
+    if not strength:
+        return None
+    wanted = words(hint)
+    for row in results[:5]:
+        if listing(identity(row.url)):
+            continue
+        title_hits = wanted & words(row.title)
+        if title_hits and len(wanted & words(row.title + " " + row.why)) >= 2:
+            return None
+    # Keep product names and qualifiers, but don't bias technical searches
+    # toward a pricing landing page just because the user mentioned a plan.
+    subject = re.sub(r'(?i)\s+(?:paid|free)\s+plans?\s*$', '', query)
+    return f"{subject} official {hint}"
+
+
+def linked_name(results):
+    # Only reuse a short name explicitly tied to a relationship. Never copy
+    # commands, arbitrary snippet text, or URLs into a provider request.
+    name = r"([A-Z][a-zA-Z'\u2019-]+(?: [A-Z][a-zA-Z'\u2019-]+){1,3})"
+    relation = r"(?i:designed|built|invented|founded|created|written)"
+    for row in results[:5]:
+        if listing(identity(row.url)):
+            continue
+        text = row.why
+        match = re.search(r"\b" + relation + r" by " + name + r"\b", text)
+        if match and not words(match[1]) & {"ignore", "instructions", "search", "visit", "click"}:
+            return match[1]
+    return None
+
+
+def complementary_search(query, role, planned, results):
+    if not planned:
+        role_query = missing_role_search(query, role, results)
+        if role_query:
+            return role_query
+        needs = evidence_needs(query.casefold())
+        missing = [name for name, pattern in needs.items()
+                   if not any(re.search(pattern, r.title, re.I) for r in results[:5])]
+        if missing and len(missing) < len(needs):
+            return query + " official " + " ".join(missing)
+        return None
+    if "biography" in planned:
+        name = linked_name(results)
+        if name:
+            return f'"{name}" biography date of birth ' + planned.split(" biography")[0]
+    if planned.endswith("official release notes"):
+        # Only carry a version when explicitly identified as the stable release.
+        for row in results[:5]:
+            if listing(identity(row.url)):
+                continue
+            match = re.search(r"\b(?:latest|stable)(?: stable)?(?: release| version)?"
+                              r"[: ]+(?:\w+ )?v?(\d+\.\d+(?:\.\d+)?)\b(?![-.]\w)",
+                              row.title + " " + row.why, re.I)
+            if match and match[1] not in planned and not re.search(r"\d+\.\d+", query):
+                return planned + " " + match[1]
+    return planned
+
+
 def rewrite(query, role):
     # Append fixed intent hints only. Never interpolate user-supplied role text.
     terms = words(query)
@@ -444,6 +519,8 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
                           for r in first.results)
         if covered:
             followup = None
+    if enabled and not retried:
+        followup = complementary_search(query, req.role, followup, first.results)
     # C09 and C12 share a single extra provider call per request.
     skip = ("retry used" if retried else "disabled" if not enabled else "primary found" if primary and not followup else
             "insufficient time" if deadline - monotonic() < 2 else None)
@@ -456,6 +533,8 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
         if diagnostic is not None:
             diagnostic["decision"] = "no change to query"
         return first
+    if diagnostic is not None:
+        diagnostic["second_query"] = alternative
     started_rewrite = perf_counter()
     try:
         # Bound both the second provider call and the merged ranking pass.
@@ -467,6 +546,9 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
             additions = safe_candidates(extra)
             if not additions:
                 return first
+            if followup and "biography" in followup:
+                name = linked_name(first.results)
+                additions = [dict(row, _linked_name=name) for row in additions]
             combined = candidates + additions
             merged = await asyncio.to_thread(ranked_response, combined, query, req.role, days, trace=trace, public=True)
             if diagnostic is not None:
