@@ -280,3 +280,55 @@ def test_table_preserves_inline_currency_and_financial_punctuation():
     assert "Loss | ($1,234.50) | " in result
     assert "USD millions" in result
     assert "Amounts exclude tax." in result
+
+
+def test_open_nested_table_resolves_same_id_and_rejects_unknown_id(monkeypatch):
+    html = (
+        '<table role="presentation"><tr><td><table><tr><th>Country</th>'
+        '<th>Gold</th><th>Silver</th></tr><tr><td>Country A</td>'
+        '<td>4</td><td>8</td></tr></table></td></tr></table>'
+    )
+    monkeypatch.setattr(
+        Access, "get", AsyncMock(return_value=Page(URL, html.encode(), "text/html"))
+    )
+    with TestClient(app) as client:
+        outline = client.post("/inspect", json={**BASE, "query": "Gold"}).json()
+        item = next(entry for entry in outline["outline"] if entry["kind"] == "table")
+        request = {**BASE, "slice_id": item["slice_id"]}
+        first = client.post("/open", json=request).json()
+        second = client.post("/open", json=request).json()
+        invalid = client.post("/open", json={**request, "slice_id": "no-such-slice"}).json()
+    assert first == second
+    assert first["slice_id"] == item["slice_id"]
+    assert first["content"] == "Country | Gold | Silver\nCountry A | 4 | 8"
+    assert invalid["error"]["code"] == "not_found"
+
+
+def test_open_preserves_code_indentation_without_neighboring_slice(monkeypatch):
+    html = "<h2>Example</h2><pre><code>  SELECT 1;\n    -- keep indentation</code></pre>"
+    html += "<h2>Other section</h2><p>Do not include this.</p>"
+    monkeypatch.setattr(
+        Access, "get", AsyncMock(return_value=Page(URL, html.encode(), "text/html"))
+    )
+    with TestClient(app) as client:
+        outline = client.post("/inspect", json={**BASE, "query": "Example"}).json()
+        item = next(entry for entry in outline["outline"] if entry["title"].endswith("Example"))
+        opened = client.post("/open", json={**BASE, "slice_id": item["slice_id"]}).json()
+    assert opened["content"] == "Example\n  SELECT 1;\n    -- keep indentation"
+
+
+def test_open_rejects_old_slice_if_successful_refetch_resolves_to_other_url(monkeypatch):
+    html = b"<h2>Policy</h2><p>These are the signed terms.</p>"
+    monkeypatch.setattr(
+        Access,
+        "get",
+        AsyncMock(side_effect=[
+            Page(URL, html, "text/html"),
+            Page(URL + "/replacement", html, "text/html"),
+        ]),
+    )
+    with TestClient(app) as client:
+        inspected = client.post("/inspect", json={**BASE, "query": "Policy"}).json()
+        item = inspected["outline"][0]
+        result = client.post("/open", json={**BASE, "slice_id": item["slice_id"]}).json()
+    assert result["error"]["code"] == "not_found"
