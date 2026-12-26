@@ -1,9 +1,10 @@
 import json
+from collections import Counter
 import math
 import os
 import re
 import unicodedata
-from datetime import date
+from datetime import date, datetime
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit, parse_qsl
 
@@ -14,6 +15,7 @@ DEFAULTS = dict(
     role=0.12,
     primary=0.20,
     copied=-0.22,
+    shared_snippet=-0.12,
     stale=-0.45,
     recent=0.035,
     version=0.50,
@@ -29,12 +31,55 @@ DEFAULTS = dict(
     period=0.38,
     wrong_period=-0.80,
     stuffing=-0.28,
+    language_mismatch=-0.30,
 )
-ROLES = {
-    "finance": "pricing cost fees billing budget",
-    "engineering": "api sdk implementation runtime latency",
-    "security": "audit authentication encryption compliance risks",
-}
+# Role descriptions activate evidence vocabularies, never provider queries.
+ROLE_PROFILES = (
+    ("finance financial accounting accountant controller procurement cfo finops",
+     "price prices pricing cost costs fees billing billed invoices invoice budget "
+     "spending charges discounts allowance overages rates subscriptions expenditure"),
+    ("engineer engineers engineering developer developers programmer devops sre",
+     "cpu memory ram runtime latency throughput sdk api implementation concurrency "
+     "execution quota quotas requests bandwidth cores storage deployment"),
+    ("security cybersecurity infosec auditor ciso appsec",
+     "security isolation vulnerabilities vulnerability sandbox sandboxing threats "
+     "audit authentication encryption compliance risks risk permissions exploits "
+     "access controls mitigation attacks cve malware authorization"),
+    ("business owner founder entrepreneur executive ceo",
+     "scalability scaling costs features growth support sla availability reliability "
+     "integration integrations enterprise revenue roi"),
+)
+ROLE_TERMS = tuple((set(names.split()), set(evidence.split()))
+                   for names, evidence in ROLE_PROFILES)
+
+
+def role_terms(role, query_terms):
+    description = words(normalize(role or ""))
+    direct, related = set(), set()
+    for names, evidence in ROLE_TERMS:
+        matches = description & evidence
+        if matches or names & description:
+            direct.update(matches)
+            related.update(evidence)
+    # A repeated query term alone cannot establish audience-specific relevance.
+    return direct - query_terms, related - query_terms
+
+
+def role_strength(profile, fields, tokens, signals):
+    direct, related = profile
+    hits = related & tokens
+    if not hits or not signals["coverage"]:
+        return 0
+    if any(signals[k] for k in ("stale", "legacy", "preview", "prerelease",
+                                "wrong_document", "wrong_period", "mismatch",
+                                "copied", "stuffing", "language_mismatch")):
+        return 0
+    # Distinct evidence beats repetitions. Give explicit needs and headings priority.
+    strength = (0.30 * min(len(hits), 3)
+                + 0.25 * bool(hits & words(fields[0]))
+                + 0.25 * bool(hits & direct))
+    primary = signals["authority"] or signals["primary"] or signals["documentation"]
+    return min(1.0 if primary else 0.35, strength)
 
 
 def weights():
@@ -55,16 +100,106 @@ def words(value):
     return set(re.findall(r"\w+", value.casefold()))
 
 
+MONTHS = {name: n for n, name in enumerate(
+    "january february march april may june july august september october november december".split(), 1)}
+MONTHS.update({name[:3]: n for name, n in MONTHS.items()})
+MONTHS["sept"] = 9
+MONTH = "(?:" + "|".join(MONTHS) + r")\.?"
+DAY = r"\d{1,2}(?:st|nd|rd|th)?"
+DATE_TEXT = rf"(?:\d{{4}}[-/]\d{{1,2}}[-/]\d{{1,2}}|{DAY} {MONTH},? \d{{4}}|{MONTH} {DAY},? \d{{4}}|{MONTH} \d{{4}})"
+DATE_PATTERN = re.compile(rf"\b{DATE_TEXT}\b", re.I)
+
+
+def calendar_day(value, *, month_start=False):
+    parts = re.sub(r"(?<=\d)(st|nd|rd|th)\b|[,.]", "", value.casefold())
+    fields = re.split(r"[-/ ]+", parts)
+    try:
+        if len(fields) == 2 and month_start:
+            return date(int(fields[1]), MONTHS[fields[0]], 1)
+        if len(fields) == 3:
+            a, b, c = fields
+            if a in MONTHS:
+                return date(int(c), MONTHS[a], int(b))
+            if b in MONTHS:
+                return date(int(c), MONTHS[b], int(a))
+            return date(int(a), int(b), int(c))
+    except (ValueError, KeyError, OverflowError):
+        pass
+    return None
+
+
 def parsed(value):
     if not isinstance(value, str):
         return None
+    value = value.strip()
+    if DATE_PATTERN.fullmatch(value):
+        return calendar_day(value)
     try:
-        return date.fromisoformat(value[:10])
-    except ValueError:
-        try:
+        if re.fullmatch(r"\d{4}-\d\d-\d\d[Tt ]\d\d:\d\d.*", value):
+            return datetime.fromisoformat(value).date()
+        if re.fullmatch(r"(?:\w{3}, )?\d{1,2} \w{3} \d{4} \d\d:\d\d(?::\d\d)? (?:GMT|UTC|[+-]\d{4})", value):
             return parsedate_to_datetime(value).date()
-        except (ValueError, TypeError, OverflowError):
-            return None
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
+
+
+def query_date(query):
+    match = re.search(rf"\b(?:as of|in force on|effective|on|at|by)\s+({DATE_TEXT})\b", query)
+    if match:
+        return calendar_day(match[1], month_start=True)
+    dates = DATE_PATTERN.findall(query)
+    return calendar_day(dates[0], month_start=True) if len(dates) == 1 else None
+
+
+def publication(row):
+    raw = row.get("published_date") or row.get("date")
+    day = parsed(raw)
+    if day and not row.get("published_date") and raw in (
+        row.get("retrieved_at"), row.get("retrieval_date"), row.get("fetched_at")
+    ):
+        return None
+    return day
+
+
+def status_on(row, text, cutoff):
+    start = parsed(row.get("effective_date"))
+    if not start:
+        match = re.search(rf"\b(?:effective|in force|takes effect|amended|amendment effective)"
+                          rf"(?: from| on| as of)?[: ]+({DATE_TEXT})\b", text)
+        if match:
+            start = calendar_day(match[1], month_start=True)
+    inactive = False
+    suspension_end = re.search(rf"\bsuspended until ({DATE_TEXT})\b", text)
+    for event in re.finditer(
+        rf"\b(superseded|expired|obsolete|suspended|repealed|revoked|reinstated|resumed)"
+        rf"(?: (?:effective |as of |from |on |since )?({DATE_TEXT}))?", text
+    ):
+        if event[1] == "suspended" and suspension_end and event.start() == suspension_end.start():
+            resume = calendar_day(suspension_end[1], month_start=True)
+            if resume and cutoff >= resume:
+                continue
+        if text[:event.start()].endswith(("not ", "never ")):
+            continue
+        when = calendar_day(event[2], month_start=True) if event[2] else None
+        if when and when > cutoff:
+            continue
+        inactive = event[1] not in {"reinstated", "resumed"}
+    for field in ("superseded_on", "repealed_on", "suspended_from"):
+        changed = parsed(row.get(field))
+        if changed and changed <= cutoff:
+            inactive = True
+    until = parsed(row.get("suspended_until"))
+    if until and cutoff > until:
+        inactive = False
+    return start, inactive
+
+
+def listing(key):
+    path = key[3].lower().rstrip("/")
+    return bool(re.search(r"/(?:search|search-results|listing|listings|results)(?:\.\w+)?$", path)
+                or (path in {"", "/index.php"} and any(
+                    name.lower() in {"q", "s", "search", "query"} for name, _ in key[4])))
 
 
 def identity(url):
@@ -177,6 +312,34 @@ def reporting_year(row, title, evidence):
     return None
 
 
+def measurement_strength(text):
+    # A topic label alone is not evidence of work performed.
+    observed = bool(re.search(
+        r"\b(?:measured|benchmarked|we tested|i tested|we recorded|our tests showed)\b", text))
+    method = bool(re.search(
+        r"\b(?:methodology|test setup|test rig|test conditions|reproduction steps|"
+        r"raw data|test configuration|\d+ (?:runs|trials|samples|iterations))\b", text))
+    metric = bool(re.search(
+        r"\b\d+(?:\.\d+)?\s*(?:ms|ns|seconds?|fps|mb/s|gb/s|watts?|mhz|ghz|requests/s)\b", text))
+    if (observed and method) or (metric and (observed or method)):
+        return 1.0
+    if method and re.search(r"\bdatasets?\b", text):
+        return 0.5
+    if observed and re.search(r"\b(?:latency|throughput|runtime|speed|power|memory)\b", text):
+        return 0.5
+    return 0.0
+
+
+def promotional(text):
+    if re.search(r"\b(?:republished from|syndicated from|reprinted from|sponsored (?:post|by|content))\b", text):
+        return True
+    pitches = re.findall(
+        r"\b(?:buy now|shop now|check (?:the )?price|limited time|best deal|"
+        r"click here|our top pick|use (?:our )?code|order now)\b", text)
+    disclosure = re.search(r"\b(?:affiliate links?|earn (?:a )?commissions?)\b", text)
+    return len(pitches) >= 2 or bool(disclosure and pitches)
+
+
 def fingerprint(host, fields):
     # Ignore short boilerplate. Keep changed numbers and negations distinct.
     tokens = re.findall(r"\w+", " ".join(fields))
@@ -201,45 +364,174 @@ def duplicate(mark, kept):
     )
 
 
-def rank(rows, query, role=None, days=None, today=None):
+# Only infer a locale where the script is reasonably predictable.
+# Ambiguous or absent signals are neutral, never exclusion criteria.
+SCRIPT_CODES = {
+    script: codes.split()
+    for script, codes in {
+        "LATIN": "en fr de es pt it nl sv da fi no pl tr vi id ms ro cs hu",
+        "GURMUKHI": "pa", "BENGALI": "bn as", "DEVANAGARI": "hi mr ne",
+        "TAMIL": "ta", "TELUGU": "te", "GUJARATI": "gu", "KANNADA": "kn",
+        "MALAYALAM": "ml", "THAI": "th", "GREEK": "el", "HEBREW": "he",
+        "ARABIC": "ar fa ur", "CYRILLIC": "ru uk bg be mk",
+        "CJK": "zh ja", "HIRAGANA": "ja", "KATAKANA": "ja", "HANGUL": "ko",
+    }.items()
+}
+KNOWN_CODES = {code for codes in SCRIPT_CODES.values() for code in codes}
+
+
+def dominant_script(text):
+    counts = Counter(unicodedata.name(c, "").split(" ", 1)[0]
+                     for c in text[:600] if c.isalpha())
+    if counts:
+        script, n = counts.most_common(1)[0]
+        if script in SCRIPT_CODES and n >= 3 and n > sum(counts.values()) / 2:
+            return script
+    return None
+
+
+def locale_hint(key):
+    host, path = key[1], key[3].casefold()
+    hints = [value.lower() for name, value in key[4] if name.lower() in {"lang", "locale", "language"}]
+    hints.append(path.strip("/").split("/", 1)[0])
+    if host.count(".") >= 2:
+        hints.append(host.split(".")[0])
+    for hint in hints:
+        code = re.split("[-_]", hint)[0]
+        if code in KNOWN_CODES and re.fullmatch(r"[a-z]{2}(?:[-_][a-z]{2,4}){0,2}", hint):
+            return code
+    return None
+
+
+def language_mismatch(script, key, fields):
+    if not script:
+        return 0
+    code = locale_hint(key)
+    if code and code not in SCRIPT_CODES[script]:
+        return 1
+    # A translated title may retain Latin product names and code examples.
+    samples = [dominant_script(field) for field in fields]
+    return sum(bool(sample and not set(SCRIPT_CODES[script]).intersection(SCRIPT_CODES[sample]))
+               for sample in samples) / 2
+
+
+def history_intent(terms):
+    return bool(terms & {"history", "historical", "biography", "born", "designed",
+                         "invented", "founded", "architect", "designer"})
+
+
+def public_identity(key, title):
+    # Comparison only. Return the original provider URL, including signatures.
+    params = key[4]
+    if not title or any(k.lower() in {"signature", "sig", "token", "expires"}
+                        or k.lower().endswith("-signature") for k, _ in params):
+        return key
+    retained = tuple((k, v) for k, v in params if k.lower() not in {"hl", "pubdate", "pstoreid", "refer"})
+    return (*key[:4], retained)
+
+
+def public_evidence(history, release, text, title, path, context, tokens):
+    if history:
+        institutional = context & {"museum", "archives", "archive", "library", "heritage",
+                                   "edu", "gov", "ac", "encyclopedia", "wiki", "university"}
+        reference = tokens & {"encyclopedia", "archive", "archives", "museum", "biography",
+                              "university", "historical", "heritage", "library"}
+        social = bool(re.search(r"/(?:reels?|shorts|posts|status|groups|watch|videos?|@[^/]+)(?:/|$)", path)
+                      or re.search(r"\b(?:likes|followers|shares|comments|subscribe|repost)\b", text))
+        return bool(institutional or reference), social
+    if release:
+        notes = bool(re.search(r"release[ -]?notes?|changelog|what.s new", title)
+                     or re.search(r"release[-_]?notes|changelog|whatsnew", path))
+        return notes, bool(PRE.search(title + " " + path))
+    return False, False
+
+
+def evidence_needs(query):
+    """Only diversify questions with distinct, recognizable evidence needs."""
+    if ANNUAL.search(query):
+        return {}
+    patterns = {
+        "release": r"\b(?:latest|stable|current)\b",
+        "notes": r"\b(?:release[ -]notes?|changelog|what.s new)\b",
+        "creator": r"\b(?:designed|designer|architect|invented|inventor|founded|created|written)\b",
+        "birth": r"\b(?:born|birth|biography)\b",
+        "event": r"\b(?:opened|opening|inaugurated|established|completed|launched)\b",
+        "cost": r"\b(?:billing|pricing|costs?|fees)\b",
+        "limits": r"\b(?:limits|quotas|memory|cpu)\b",
+        "security": r"\b(?:isolation|vulnerabilities|security|encryption)\b",
+    }
+    needs = {name: pattern for name, pattern in patterns.items() if re.search(pattern, query)}
+    if "notes" not in needs:
+        needs.pop("release", None)
+    return needs if len(needs) > 1 else {}
+
+
+def evidence_order(ranked, coverage):
+    ordered = sorted(ranked, key=lambda row: (listing(row[1]), -row[0]))
+    if not ordered or not coverage:
+        return ordered
+    # Keep the best result. Only promote a source that adds missing evidence.
+    selected = [ordered.pop(0)]
+    covered = set(coverage.get(selected[0][4], ()))
+    while ordered and len(selected) < 5:
+        pos = next((i for i, row in enumerate(ordered)
+                    if coverage.get(row[4], set()) - covered), None)
+        if pos is None:
+            break
+        selected.append(ordered.pop(pos))
+        covered.update(coverage[selected[-1][4]])
+    return selected + ordered
+
+
+def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=False):
     today = today or date.today()
     w = weights()
     q = normalize(query).casefold()
     terms = words(q)
+    needs = evidence_needs(q) if public else {}
+    coverage = {}
+    history = public and history_intent(terms) and not ANNUAL.search(q)
+    release_query = public and "release" in terms and bool(terms & {"notes", "stable", "latest"})
+    query_script = dominant_script(q)
     phrases = re.findall(r'"([^"]+)"', q) or [q]
-    audience = words(role or "")
-    for name, hints in ROLES.items():
-        if name in audience:
-            audience.update(words(hints))
-    # A query word alone is not independent evidence of role relevance.
-    audience.difference_update(terms)
+    audience = role_terms(role, terms)
     # Scale against the maximum positive contribution, preserving score order.
     ceiling = max(1.0, sum(max(0, value) for value in w.values()))
-    target = re.search(r"\b(?:as of|on|effective)\s+(\d{4}-\d\d-\d\d)", q)
-    cutoff = (parsed(target[1]) if target else None) or today
+    target = query_date(q)
+    cutoff = target or today
     requested = versions(q)
     year = YEAR.search(re.sub(r"\bfy(?=\d{4}\b)", "", q)) if not target else None
     annual = bool(ANNUAL.search(q))
     doc_query = bool(terms & DOCS)
     subjects = {t for t in terms - GENERIC if t.isalpha() and len(t) >= 3}
     ranked = []
+    snippets = {}
     # Mirrors participate in the same release comparison.
     newest = ()
+    newest_local = ()
     compare_docs = doc_query and not requested and not year and not target
     if compare_docs:
         rows = list(rows)
         for row in rows:
             key = identity(row.get("url"))
-            if not key or preview(key) or unstable(row, key):
+            if not key or listing(key) or preview(key) or unstable(row, key):
                 continue
             title_words = words(row.get("title") or "")
             if subjects and not subjects & (title_words | words(key[1])):
                 continue
-            pub = parsed(row.get("published_date") or row.get("date"))
-            if pub and (pub > cutoff or (days and (today - pub).days > days)):
+            pub = publication(row)
+            if (pub and pub > min(today, cutoff)) or (days and (not pub or (today - pub).days > days)):
                 continue
-            newest = max(newest, doc_release(row, key))
-    for row in rows:
+            release = doc_release(row, key)
+            newest = max(newest, release)
+            if query_script and not language_mismatch(query_script, key, (row.get("title") or "", "")):
+                newest_local = max(newest_local, release)
+    effective_dates = {}
+    doc_groups = {}
+    variants = {}
+    for index, row in enumerate(rows):
+        if trace is not None:
+            trace[index] = {"status": "invalid URL"}
         key = identity(row.get("url"))
         if not key:
             continue
@@ -254,15 +546,14 @@ def rank(rows, query, role=None, days=None, today=None):
         )
         text = " ".join(fields)
         tokens = words(text)
-        published = parsed(row.get("published_date") or row.get("date"))
-        effective = re.search(r"\beffective(?: from| on)?\s+(\d{4}-\d\d-\d\d)", text)
-        start = parsed(row.get("effective_date")) or (
-            parsed(effective[1]) if effective else None
-        )
-        end = parsed(row.get("expires"))
-        if (start or published or cutoff) > cutoff or (end and end < cutoff):
+        published = publication(row)
+        start, inactive = status_on(row, text, cutoff)
+        end = parsed(row.get("expires") or row.get("effective_until"))
+        if trace is not None:
+            trace[index]["status"] = "outside date window"
+        if (published and published > today) or (start or published or cutoff) > cutoff or (end and end < cutoff):
             continue
-        if days and published and (today - published).days > days:
+        if days and (not published or (today - published).days > days):
             continue
         age = (cutoff - (start or published or cutoff)).days
         host, path = key[1], key[3].casefold()
@@ -313,18 +604,34 @@ def rank(rows, query, role=None, days=None, today=None):
             or re.search(r"\bend[- ]of[- ]life\b", text)
         )
         release = doc_release(row, key) if compare_docs else ()
-        older = bool(release and release < newest)
+        # A rolling major/minor branch can refer to the latest patch.
+        branch = re.search(r"/v?(\d{1,3})(?:/|$)", path)
+        if compare_docs and not release and branch:
+            release = (int(branch[1]),)
+        # A translated rolling branch may be one minor ahead of the newest
+        # available local manual. Do not classify that adjacent branch as obsolete.
+        reference = newest
+        if (len(newest_local) >= 2 and len(newest) >= 2
+                and newest_local[0] == newest[0]
+                and newest[1] - newest_local[1] <= 1
+                and not language_mismatch(query_script, key, fields)):
+            reference = newest_local
+        older = bool(release and release < reference[:len(release)])
         premature = bool(
             annual and year and early_publication(fields[1], published, int(year[0]))
         )
         if premature and period == year[0]:
             years = set()
-        measurement = bool(tokens & {"measured", "methodology", "dataset"})
-        independent = bool(
-            terms & {"independent", "benchmark", "measurements", "review"}
-        )
+        commercial = promotional(text)
+        measurement = measurement_strength(text) if topical and not annual else 0
+        independent = bool(terms & {"independent", "benchmark", "measurements", "review"})
+        research = independent or bool(terms & {
+            "benchmarks", "performance", "latency", "throughput", "methodology",
+            "experiments", "research", "measurement", "tests",
+        })
 
         signals = dict(
+            language_mismatch=language_mismatch(query_script, key, fields),
             provider=min(1, max(0, float(row.get("score") or 0))),
             coverage=len(terms & tokens) / max(1, len(terms)),
             exact=all(
@@ -334,11 +641,9 @@ def rank(rows, query, role=None, days=None, today=None):
                 )
                 for p in phrases
             ),
-            role=bool(audience & tokens),
-            primary=measurement and bool(tokens & terms),
-            independent_evidence=independent
-            and measurement
-            and bool(subjects & tokens),
+            role=0,
+            primary=measurement if not commercial else 0,
+            independent_evidence=measurement if research and not commercial else 0,
             authority=named and not independent and not wrong_type and not repeated,
             documentation=topical
             and ((docs and doc_query) or (annual and investor and not wrong_type)),
@@ -350,16 +655,47 @@ def rank(rows, query, role=None, days=None, today=None):
             period=bool(year and year[0] in years),
             wrong_period=premature or bool(year and years and year[0] not in years),
             stuffing=repeated,
-            copied=bool(tokens & {"affiliate", "sponsored", "syndicated"}),
-            stale=bool(
-                tokens & {"superseded", "expired", "obsolete", "suspended", "repealed"}
-            )
-            and not target,
+            copied=commercial,
+            stale=inactive,
             recent=1 / (1 + age / 365) if (start or published) else 0,
             version=matched,
             mismatch=bool(requested and found and not matched),
         )
+        if topical and (history or release_query):
+            evidence_match, weak = public_evidence(
+                history, release_query, text, fields[0], path, context, tokens)
+            if evidence_match:
+                signals["document"] = True
+            if weak:
+                signals["preview" if release_query else "copied"] = True
+        if role and not listing(key):
+            signals["role"] = role_strength(audience, fields, tokens, signals)
         score = sum(w[k] * v for k, v in signals.items())
+        if needs and score > 0 and not listing(key) and not any(
+            signals[k] for k in ("copied", "stale", "legacy", "preview", "language_mismatch",
+                                 "stuffing", "wrong_period", "mismatch", "prerelease")
+        ):
+            entity = row.get("_linked_name")
+            linked = bool(entity and entity.casefold() in text)
+            anchors = subjects - {"who", "what", "which", "when", "where", "was", "that",
+                                  "person", "its", "stable", "release", "notes"}
+            anchors = {a for a in anchors if not any(re.search(p, a) for p in needs.values())}
+            if linked or named or anchors & (tokens | words(host)):
+                matches = {k for k, pattern in needs.items() if re.search(pattern, text)}
+                if "birth" in matches and not (linked or YEAR.search(text)):
+                    matches.discard("birth")
+                if "notes" in matches and not re.search(needs["notes"], fields[0] + " " + path):
+                    matches.discard("notes")
+                if matches:
+                    coverage[index] = matches
+        if trace is not None:
+            trace[index] = dict(status="no relevance", base=score,
+                                locale=locale_hint(key),
+                                script_match=bool(query_script and not signals["language_mismatch"]
+                                                  and any(dominant_script(f) == query_script for f in fields)),
+                                obsolete=bool(legacy or older or signals["stale"] or unstable(row, key)),
+                                parts={k: round(w[k] * v, 6) for k, v in signals.items() if v},
+                                release=release, newest=newest, ceiling=ceiling)
         if not (signals["coverage"] or signals["provider"] or signals["exact"]):
             continue
         reasons = [
@@ -375,6 +711,8 @@ def rank(rows, query, role=None, days=None, today=None):
             if signals[k]
         ]
         why = ". ".join(reasons + [evidence or title])[:300]
+        if listing(key):
+            score = min(0, score)
         result = dict(
             url=row["url"],
             title=title,
@@ -382,19 +720,119 @@ def rank(rows, query, role=None, days=None, today=None):
             trust=round(min(1, max(0, score / ceiling)), 4),
             why=why,
         )
-        ranked.append((score, key, result, fingerprint(host, fields)))
+        # Only compare relevant documentation. Keep unidentified languages neutral.
+        group = "other"
+        if compare_docs and (docs or tokens & DOCS) and (subjects & tokens):
+            if any(signals[k] for k in ("legacy", "stale", "prerelease", "preview")):
+                group = "outdated_or_preview"
+            elif signals["language_mismatch"]:
+                group = "translated"
+            elif newest and not release and not named and not (context & {"stable", "current"}):
+                group = "unverified_version"
+            elif query_script and any(dominant_script(f) == query_script for f in fields):
+                group = "current_match"
+        doc_groups[index] = group
+        mark = fingerprint(host, fields)
+        if public:
+            canonical = public_identity(key, fields[0])
+            variants[index] = (canonical, fields[0])
+            if any(k.lower() == "refer" for k, _ in key[4]) and canonical != key:
+                key = (*key[:4], tuple((k, v) for k, v in key[4] if k.lower() != "refer"))
+            if mark and canonical[4]:
+                # Separate versions, filters, record IDs and signed URLs.
+                mark = ((host, canonical[4]), mark[1], mark[2])
+            elif history and mark:
+                # Compare syndicated historical passages across hosts.
+                mark = ("", mark[1], mark[2])
+        if start and not inactive and not listing(key) and signals["coverage"] and not annual and not history:
+            effective_dates[index] = start
+        ranked.append((score, key, result, mark, index))
+        snippet = fingerprint(host, (fields[1][:1200],))
+        if snippet and len(snippet[2]) >= 16:
+            # Prefer evidence of authorship over provider order. Ties are ambiguous.
+            quality = (not signals["copied"], signals["authority"] or signals["documentation"],
+                       signals["primary"], score)
+            snippets[index] = (snippet, quality)
+
+    # Compare only eligible snippets. Shared wording never removes a URL.
+    for i, (score, key, result, mark, index) in enumerate(ranked):
+        if index not in snippets:
+            continue
+        (host, facts, grams), quality = snippets[index]
+        if not quality[0]:  # Already demoted for promotional or syndicated content.
+            continue
+        if any(other != host and facts == other_facts and better > quality
+               and len(grams & other_grams) >= .8 * len(grams | other_grams)
+               for (other, other_facts, other_grams), better in snippets.values()):
+            score += w["shared_snippet"]
+            result["trust"] = round(min(1, max(0, score / ceiling)), 4)
+            ranked[i] = (score, key, result, mark, index)
+            coverage.pop(index, None)
+            if trace is not None:
+                trace[index]["parts"]["shared_snippet"] = w["shared_snippet"]
+                trace[index]["base"] = score
+
+    # Prefer the latest eligible effective version, independent of upload date.
+    if effective_dates:
+        latest = max(effective_dates.values())
+        for i, (score, key, result, mark, index) in enumerate(ranked):
+            if effective_dates.get(index) == latest:
+                score += w["period"]
+                result["trust"] = round(min(1, max(0, score / ceiling)), 4)
+                ranked[i] = (score, key, result, mark, index)
+
+    # Keep current documentation ahead of outdated copies, then prefer the
+    # query language among current copies. Never penalize a missing alternative.
+    for _, key, _, _, index in ranked:
+        if listing(key):
+            doc_groups[index] = "listing"
+    floor = None
+    for group in ("outdated_or_preview", "translated", "current_match"):
+        if group == "current_match":
+            # An unversioned third-party copy cannot establish currentness.
+            for item in ranked:
+                if doc_groups[item[4]] == "unverified_version":
+                    floor = item[0] if floor is None else max(floor, item[0])
+        positions = [i for i, item in enumerate(ranked) if doc_groups[item[4]] == group]
+        if not positions:
+            continue
+        for i in positions:
+            base, key, result, mark, index = ranked[i]
+            score = base
+            if floor is not None and base <= floor:
+                # Preserve ordering within the group and stay below the ceiling.
+                score = floor + (ceiling - floor) * .01 / (1 + floor - base)
+                result["trust"] = round(min(1, max(0, score / ceiling)), 4)
+                ranked[i] = (score, key, result, mark, index)
+        floor = max(ranked[i][0] for i in positions)
+    if trace is not None:
+        for score, key, result, _, index in ranked:
+            trace[index].update(listing=listing(key), status="not selected", group=doc_groups[index],
+                                adjustment=score-trace[index]["base"], score=score,
+                                trust=result["trust"])
     seen = set()
+    seen_variants = set()
     output = []
     kept = []
-    for _, key, item, mark in sorted(ranked, key=lambda x: x[0], reverse=True):
+    for _, key, item, mark, index in evidence_order(ranked, coverage):
         if len(output) == 10:
             break
-        if key in seen or duplicate(mark, kept) or len(encode(output + [item])) > 65536:
+        if key in seen or (public and variants[index] in seen_variants) or duplicate(mark, kept):
+            if trace is not None:
+                trace[index]["status"] = "duplicate"
+            continue
+        if len(encode(output + [item])) > 65536:
+            if trace is not None:
+                trace[index]["status"] = "byte limit"
             continue
         seen.add(key)
+        if public:
+            seen_variants.add(variants[index])
         if mark:
             kept.append(mark)
         output.append(item)
+        if trace is not None:
+            trace[index]["status"] = f"rank {len(output)}"
     return output
 
 

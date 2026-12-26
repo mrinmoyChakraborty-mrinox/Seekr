@@ -106,6 +106,7 @@ def test_dotenv_provider(tmp_path, monkeypatch):
     assert discovery.public_search("sample") == []
 
 
+@patch.dict("os.environ", FIND_REWRITE="0")
 def test_standalone_and_shared_routes():
     from fastapi.testclient import TestClient
 

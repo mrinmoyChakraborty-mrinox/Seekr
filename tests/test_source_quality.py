@@ -233,3 +233,43 @@ def test_weaker_other_site_cannot_displace_stronger_results():
     results = rank([weak, *reversed(strong)], "Transit fares")
     assert [r["url"] for r in results] == [r["url"] for r in strong + [weak]]
     assert all(a["trust"] > b["trust"] for a, b in zip(results, results[1:]))
+
+
+def test_language_locale_preserves_translated_alternative():
+    translated = page("docs.nuvra.test/pa/guide", "Nuvra usage guide", score=1)
+    original = page("docs.nuvra.test/guide", "Nuvra usage guide", score=.6)
+    results = rank([translated, original], "Nuvra usage guide")
+    assert [r["url"] for r in results] == [original["url"], translated["url"]]
+
+
+def test_language_script_without_locale():
+    english = page("archive.test/a", "Nuvra guide", "Using the command line")
+    bengali = page("archive.test/b", "Nuvra \u09ac\u09cd\u09af\u09ac\u09b9\u09be\u09b0",
+                   "\u09b8\u09b9\u099c \u09a8\u09bf\u09b0\u09cd\u09a6\u09c7\u09b6\u09bf\u0995\u09be")
+    wins("Nuvra", english, bengali)
+    wins("\u09b8\u09b9\u099c \u09a8\u09bf\u09b0\u09cd\u09a6\u09c7\u09b6\u09bf\u0995\u09be", bengali, english)
+
+
+def test_current_language_beats_high_scoring_translation():
+    translated = page("docs.lunara.test/pa/4/reference",
+                      "Lunara indexing documentation 4.8.1", "Measured indexing", 1)
+    current = page("archive.test/4.8/reference", "Lunara indexing documentation", score=.1)
+    obsolete = page("docs.lunara.test/2/reference", "Lunara indexing documentation", score=1)
+    trace = {}
+    results = rank([translated, obsolete, current], "Lunara indexing documentation",
+                   "developer", trace=trace)
+    assert trace[0]["parts"]["language_mismatch"] == -.30
+    assert trace[0]["base"] > trace[2]["base"]
+    assert [r["url"] for r in results] == [current["url"], translated["url"], obsolete["url"]]
+    assert results[0]["trust"] > results[1]["trust"]
+
+
+def test_missing_current_language_keeps_translation_above_obsolete():
+    translated = page("archive.test/pa/4/reference", "Lunara indexing documentation 4.8.1", score=.1)
+    old = page("docs.lunara.test/2/reference", "Lunara indexing documentation", "Measured indexing", 1)
+    trace = {}
+    result = rank([old, translated], "Lunara indexing documentation", "developer", trace=trace)
+    assert trace[0]["group"] == "outdated_or_preview"
+    assert trace[1]["group"] == "translated"
+    assert result[0]["url"] == translated["url"]
+    assert len(result) == 2
