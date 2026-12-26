@@ -3,6 +3,8 @@ import asyncio
 import hashlib
 import hmac
 import json
+from collections import Counter
+from math import log
 import re
 import secrets
 from dataclasses import dataclass
@@ -47,21 +49,54 @@ class Snapshot:
             raise Failure("not_found")
         return self.pieces[slice_id]
 
-    def preview(self, query):
-        terms = set(re.findall(r"\w+", query.casefold()))
+    def rank(self, words):
+        """Weight matches by rarity across all slices before applying the reply cap."""
+        terms = set(words)
+        pairs = set(zip(words, words[1:]))
+        phrase = " " + " ".join(words) + " "
+        frequency = Counter()
+        matches = []
 
-        def score(piece):
-            def hits(text):
-                return len(terms.intersection(re.findall(r"\w+", text.casefold())))
+        def features(text):
+            tokens = re.findall(r"\w+", text.casefold())
+            hits = terms.intersection(tokens)
+            adjacent = pairs.intersection(zip(tokens, tokens[1:]))
+            exact = len(words) > 1 and phrase in " " + " ".join(tokens) + " "
+            return hits, adjacent, exact
 
+        for piece in self.pieces.values():
             body = " ".join(visible(x) for x in self.events[piece.start : piece.stop])
-            return 2 * hits(piece.info.title) + hits(body)
+            title_hits = features(piece.info.title)
+            body_hits = features(body)
+            frequency.update(title_hits[0] | body_hits[0])
+            matches.append((piece, title_hits, body_hits))
 
-        ranked = (
-            sorted(self.pieces.values(), key=score, reverse=True)
-            if terms
-            else self.pieces.values()
-        )
+        weights = {
+            w: 0.25 + log((len(matches) + 1) / (count + 0.5))
+            for w, count in frequency.items()
+        }
+
+        def score(features):
+            hits, adjacent, exact = features
+            total = sum(weights[w] for w in sorted(hits))
+            return total * (1 + exact) + sum(
+                (weights[a] + weights[b]) / 2 for a, b in sorted(adjacent)
+            )
+
+        return [
+            piece
+            for piece, _, _ in sorted(
+                matches,
+                key=lambda item: 1.5 * score(item[1]) + score(item[2]),
+                reverse=True,
+            )
+        ]
+
+    def preview(self, query):
+        words = re.findall(r"\w+", query.casefold())
+        ranked = self.pieces.values()
+        if words:
+            ranked = self.rank(words)
         items = [p.info for p in ranked]
         warnings = self.warnings.copy()
         reply = InspectResponse(outline=items[:200], warnings=warnings)
@@ -379,6 +414,8 @@ def build(html, req, final_url, *, document=False, after_render=False):
         if label:
             parts.append(label)
         heading = " › ".join(parts) or title or "Overview"
+        if document and not parts and not title:
+            heading = clean(visible(stream[start]))[:96] or "Overview"
         if len(heading) > 240:
             heading = heading[:80] + " … " + heading[-150:]
         size = len(" ".join(visible(x) for x in stream[start:stop]))
@@ -453,7 +490,15 @@ def parse_page(page, req):
             if markdown
             else None
         )
-        if heading:
+        # Numbered headings start at column zero. Indented TOC entries stay prose.
+        numbered = mime == "text/plain" and re.fullmatch(
+            r"(\d+(?:\.\d+)*)\.?[ \t]+\S.{0,140}",
+            line.rstrip("\r\n"),
+        )
+        if numbered and ("." in numbered[1] or line.startswith(numbered[1] + ".")):
+            level = min(6, numbered[1].count(".") + 1)
+            blocks.append(f"<h{level}>{escape(clean(line))}</h{level}>")
+        elif heading:
             level = len(heading[1])
             blocks.append(f"<h{level}>{escape(heading[2])}</h{level}>")
         else:

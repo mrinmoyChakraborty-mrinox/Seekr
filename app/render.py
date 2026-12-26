@@ -2,7 +2,7 @@
 
 import os
 
-from .access import Access, Page, origin, parse
+from .access import USER_AGENT, Access, Page, origin, parse
 
 
 async def render(page: Page, access: Access):
@@ -25,7 +25,7 @@ async def render(page: Page, access: Access):
         )
         try:
             context = await browser.new_context(
-                service_workers="block", accept_downloads=False
+                user_agent=USER_AGENT, service_workers="block", accept_downloads=False
             )
             tab = await context.new_page()
 

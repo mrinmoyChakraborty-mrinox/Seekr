@@ -2,6 +2,7 @@
 
 import asyncio
 import ipaddress
+import os
 import re
 import socket
 from dataclasses import dataclass
@@ -10,6 +11,12 @@ from urllib.parse import urljoin
 import httpx
 
 from .schemas import Account, Failure, web_url
+
+# Optional public project URL or operator email, never benchmark credentials.
+_contact = os.getenv("CONTEXTLENS_CONTACT", "").strip()
+USER_AGENT = "ContextLens/1.0 (local search engine)"
+if _contact and _contact.isascii() and _contact.isprintable():
+    USER_AGENT = f"ContextLens/1.0 (local search engine; {_contact})"
 
 MAX_BYTES = 8 * 1024 * 1024
 SITE = re.compile(r"[a-z0-9-]+-[a-z0-9-]+\.sites\.hack\.produck\.dev")
@@ -93,7 +100,11 @@ class Access:
                 raise Failure("blocked")
             address = await resolve(url)
             # A fresh pool per hop prevents cross-host TLS connection reuse.
-            headers = {"Host": url.netloc.decode(), "Accept-Encoding": "identity"}
+            headers = {
+                "Host": url.netloc.decode(),
+                "Accept-Encoding": "identity",
+                "User-Agent": USER_AGENT,
+            }
             if same and self.cookie:
                 headers["Cookie"] = self.cookie
             async with httpx.AsyncClient(timeout=6, trust_env=False) as client:
