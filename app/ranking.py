@@ -4,7 +4,7 @@ import math
 import os
 import re
 import unicodedata
-from datetime import date
+from datetime import date, datetime
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit, parse_qsl
 
@@ -57,16 +57,106 @@ def words(value):
     return set(re.findall(r"\w+", value.casefold()))
 
 
+MONTHS = {name: n for n, name in enumerate(
+    "january february march april may june july august september october november december".split(), 1)}
+MONTHS.update({name[:3]: n for name, n in MONTHS.items()})
+MONTHS["sept"] = 9
+MONTH = "(?:" + "|".join(MONTHS) + r")\.?"
+DAY = r"\d{1,2}(?:st|nd|rd|th)?"
+DATE_TEXT = rf"(?:\d{{4}}[-/]\d{{1,2}}[-/]\d{{1,2}}|{DAY} {MONTH},? \d{{4}}|{MONTH} {DAY},? \d{{4}}|{MONTH} \d{{4}})"
+DATE_PATTERN = re.compile(rf"\b{DATE_TEXT}\b", re.I)
+
+
+def calendar_day(value, *, month_start=False):
+    parts = re.sub(r"(?<=\d)(st|nd|rd|th)\b|[,.]", "", value.casefold())
+    fields = re.split(r"[-/ ]+", parts)
+    try:
+        if len(fields) == 2 and month_start:
+            return date(int(fields[1]), MONTHS[fields[0]], 1)
+        if len(fields) == 3:
+            a, b, c = fields
+            if a in MONTHS:
+                return date(int(c), MONTHS[a], int(b))
+            if b in MONTHS:
+                return date(int(c), MONTHS[b], int(a))
+            return date(int(a), int(b), int(c))
+    except (ValueError, KeyError, OverflowError):
+        pass
+    return None
+
+
 def parsed(value):
     if not isinstance(value, str):
         return None
+    value = value.strip()
+    if DATE_PATTERN.fullmatch(value):
+        return calendar_day(value)
     try:
-        return date.fromisoformat(value[:10])
-    except ValueError:
-        try:
+        if re.fullmatch(r"\d{4}-\d\d-\d\d[Tt ]\d\d:\d\d.*", value):
+            return datetime.fromisoformat(value).date()
+        if re.fullmatch(r"(?:\w{3}, )?\d{1,2} \w{3} \d{4} \d\d:\d\d(?::\d\d)? (?:GMT|UTC|[+-]\d{4})", value):
             return parsedate_to_datetime(value).date()
-        except (ValueError, TypeError, OverflowError):
-            return None
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
+
+
+def query_date(query):
+    match = re.search(rf"\b(?:as of|in force on|effective|on|at|by)\s+({DATE_TEXT})\b", query)
+    if match:
+        return calendar_day(match[1], month_start=True)
+    dates = DATE_PATTERN.findall(query)
+    return calendar_day(dates[0], month_start=True) if len(dates) == 1 else None
+
+
+def publication(row):
+    raw = row.get("published_date") or row.get("date")
+    day = parsed(raw)
+    if day and not row.get("published_date") and raw in (
+        row.get("retrieved_at"), row.get("retrieval_date"), row.get("fetched_at")
+    ):
+        return None
+    return day
+
+
+def status_on(row, text, cutoff):
+    start = parsed(row.get("effective_date"))
+    if not start:
+        match = re.search(rf"\b(?:effective|in force|takes effect|amended|amendment effective)"
+                          rf"(?: from| on| as of)?[: ]+({DATE_TEXT})\b", text)
+        if match:
+            start = calendar_day(match[1], month_start=True)
+    inactive = False
+    suspension_end = re.search(rf"\bsuspended until ({DATE_TEXT})\b", text)
+    for event in re.finditer(
+        rf"\b(superseded|expired|obsolete|suspended|repealed|revoked|reinstated|resumed)"
+        rf"(?: (?:effective |as of |from |on |since )?({DATE_TEXT}))?", text
+    ):
+        if event[1] == "suspended" and suspension_end and event.start() == suspension_end.start():
+            resume = calendar_day(suspension_end[1], month_start=True)
+            if resume and cutoff >= resume:
+                continue
+        if text[:event.start()].endswith(("not ", "never ")):
+            continue
+        when = calendar_day(event[2], month_start=True) if event[2] else None
+        if when and when > cutoff:
+            continue
+        inactive = event[1] not in {"reinstated", "resumed"}
+    for field in ("superseded_on", "repealed_on", "suspended_from"):
+        changed = parsed(row.get(field))
+        if changed and changed <= cutoff:
+            inactive = True
+    until = parsed(row.get("suspended_until"))
+    if until and cutoff > until:
+        inactive = False
+    return start, inactive
+
+
+def listing(key):
+    path = key[3].lower().rstrip("/")
+    return bool(re.search(r"/(?:search|search-results|listing|listings|results)(?:\.\w+)?$", path)
+                or (path in {"", "/index.php"} and any(
+                    name.lower() in {"q", "s", "search", "query"} for name, _ in key[4])))
 
 
 def identity(url):
@@ -302,8 +392,8 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
     audience.difference_update(terms)
     # Scale against the maximum positive contribution, preserving score order.
     ceiling = max(1.0, sum(max(0, value) for value in w.values()))
-    target = re.search(r"\b(?:as of|on|effective)\s+(\d{4}-\d\d-\d\d)", q)
-    cutoff = (parsed(target[1]) if target else None) or today
+    target = query_date(q)
+    cutoff = target or today
     requested = versions(q)
     year = YEAR.search(re.sub(r"\bfy(?=\d{4}\b)", "", q)) if not target else None
     annual = bool(ANNUAL.search(q))
@@ -318,18 +408,19 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
         rows = list(rows)
         for row in rows:
             key = identity(row.get("url"))
-            if not key or preview(key) or unstable(row, key):
+            if not key or listing(key) or preview(key) or unstable(row, key):
                 continue
             title_words = words(row.get("title") or "")
             if subjects and not subjects & (title_words | words(key[1])):
                 continue
-            pub = parsed(row.get("published_date") or row.get("date"))
-            if pub and (pub > cutoff or (days and (today - pub).days > days)):
+            pub = publication(row)
+            if (pub and pub > min(today, cutoff)) or (days and (not pub or (today - pub).days > days)):
                 continue
             release = doc_release(row, key)
             newest = max(newest, release)
             if query_script and not language_mismatch(query_script, key, (row.get("title") or "", "")):
                 newest_local = max(newest_local, release)
+    effective_dates = {}
     doc_groups = {}
     variants = {}
     for index, row in enumerate(rows):
@@ -349,17 +440,14 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
         )
         text = " ".join(fields)
         tokens = words(text)
-        published = parsed(row.get("published_date") or row.get("date"))
-        effective = re.search(r"\beffective(?: from| on)?\s+(\d{4}-\d\d-\d\d)", text)
-        start = parsed(row.get("effective_date")) or (
-            parsed(effective[1]) if effective else None
-        )
-        end = parsed(row.get("expires"))
+        published = publication(row)
+        start, inactive = status_on(row, text, cutoff)
+        end = parsed(row.get("expires") or row.get("effective_until"))
         if trace is not None:
             trace[index]["status"] = "outside date window"
-        if (start or published or cutoff) > cutoff or (end and end < cutoff):
+        if (published and published > today) or (start or published or cutoff) > cutoff or (end and end < cutoff):
             continue
-        if days and published and (today - published).days > days:
+        if days and (not published or (today - published).days > days):
             continue
         age = (cutoff - (start or published or cutoff)).days
         host, path = key[1], key[3].casefold()
@@ -461,10 +549,7 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
             wrong_period=premature or bool(year and years and year[0] not in years),
             stuffing=repeated,
             copied=bool(tokens & {"affiliate", "sponsored", "syndicated"}),
-            stale=bool(
-                tokens & {"superseded", "expired", "obsolete", "suspended", "repealed"}
-            )
-            and not target,
+            stale=inactive,
             recent=1 / (1 + age / 365) if (start or published) else 0,
             version=matched,
             mismatch=bool(requested and found and not matched),
@@ -500,6 +585,8 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
             if signals[k]
         ]
         why = ". ".join(reasons + [evidence or title])[:300]
+        if listing(key):
+            score = min(0, score)
         result = dict(
             url=row["url"],
             title=title,
@@ -529,10 +616,24 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
             elif history and mark:
                 # Compare syndicated historical passages across hosts.
                 mark = ("", mark[1], mark[2])
+        if start and not inactive and not listing(key) and signals["coverage"] and not annual and not history:
+            effective_dates[index] = start
         ranked.append((score, key, result, mark, index))
+
+    # Prefer the latest eligible effective version, independent of upload date.
+    if effective_dates:
+        latest = max(effective_dates.values())
+        for i, (score, key, result, mark, index) in enumerate(ranked):
+            if effective_dates.get(index) == latest:
+                score += w["period"]
+                result["trust"] = round(min(1, max(0, score / ceiling)), 4)
+                ranked[i] = (score, key, result, mark, index)
 
     # Keep current documentation ahead of outdated copies, then prefer the
     # query language among current copies. Never penalize a missing alternative.
+    for _, key, _, _, index in ranked:
+        if listing(key):
+            doc_groups[index] = "listing"
     floor = None
     for group in ("outdated_or_preview", "translated", "current_match"):
         if group == "current_match":
@@ -553,15 +654,15 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
                 ranked[i] = (score, key, result, mark, index)
         floor = max(ranked[i][0] for i in positions)
     if trace is not None:
-        for score, _, result, _, index in ranked:
-            trace[index].update(status="not selected", group=doc_groups[index],
+        for score, key, result, _, index in ranked:
+            trace[index].update(listing=listing(key), status="not selected", group=doc_groups[index],
                                 adjustment=score-trace[index]["base"], score=score,
                                 trust=result["trust"])
     seen = set()
     seen_variants = set()
     output = []
     kept = []
-    for _, key, item, mark, index in sorted(ranked, key=lambda x: x[0], reverse=True):
+    for _, key, item, mark, index in sorted(ranked, key=lambda x: (listing(x[1]), -x[0])):
         if len(output) == 10:
             break
         if key in seen or (public and variants[index] in seen_variants) or duplicate(mark, kept):

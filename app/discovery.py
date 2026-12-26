@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 from dotenv import dotenv_values
 
 from .access import SITE, Access, origin, parse
-from .ranking import ANNUAL, DOCS, history_intent, identity, normalize, rank, words
+from .ranking import ANNUAL, DOCS, history_intent, identity, listing, normalize, rank, words
 from .schemas import Failure, FindRequest, FindResponse
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -263,7 +263,7 @@ def safe_candidates(rows):
 
 
 def primary_reason(entry, query):
-    if not entry["status"].startswith("rank "):
+    if entry.get("listing") or not entry["status"].startswith("rank "):
         return None
     parts = entry["parts"]
     if not entry["script_match"] or entry["obsolete"]:
@@ -440,7 +440,7 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
         if "biography" in followup:
             covered = re.search(r"\b(?:born|birth)\b.{0,40}\b\d{4}\b", evidence)
         else:
-            covered = any(re.search(r"release notes|changelog|what.s new", r.title, re.I)
+            covered = any(not listing(identity(r.url)) and re.search(r"release notes|changelog|what.s new", r.title, re.I)
                           for r in first.results)
         if covered:
             followup = None
