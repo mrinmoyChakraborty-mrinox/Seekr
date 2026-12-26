@@ -1,31 +1,59 @@
 """Render a shell with network requests fulfilled by the same guarded HTTP client."""
 
+import asyncio
 import os
 
 from .access import USER_AGENT, Access, Page, origin, parse
+from .diagnostics import mark
+
+READY_SCRIPT = """() => {
+  const body = document.body;
+  if (!body) return false;
+  const text = body.innerText.trim();
+  if (!text) return false;
+  if (document.querySelector('[aria-busy="true"]')) return false;
+  if (document.querySelector('#app:empty, #root:empty, #__next:empty, [data-reactroot]:empty')) return false;
+  if (/^loading[. …]*$/i.test(text)) return false;
+  const pending = document.querySelector(
+    '[data-reply-count]:empty, .comments:empty, .replies:empty, .discussion:empty'
+  );
+  if (pending) return false;
+  return true;
+}"""
 
 
 async def render(page: Page, access: Access):
     from playwright.async_api import TimeoutError as BrowserTimeout
     from playwright.async_api import async_playwright
 
-    budget = 24
+    mark(render_attempted=True)
+    budget = 64
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(
-            channel=os.getenv("CONTEXTLENS_CHANNEL") or None,
-            chromium_sandbox=True,
-            proxy={
-                "server": "http://unreachable.invalid:8080",
-                "bypass": "<-loopback>",
-            },
-            args=[
-                "--disable-background-networking",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-            ],
-        )
+        try:
+            browser = await asyncio.wait_for(
+                pw.chromium.launch(
+                    channel=os.getenv("CONTEXTLENS_CHANNEL") or None,
+                    chromium_sandbox=True,
+                    proxy={
+                        "server": "http://unreachable.invalid:8080",
+                        "bypass": "<-loopback>",
+                    },
+                    args=[
+                        "--disable-background-networking",
+                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                    ],
+                ),
+                timeout=7,
+            )
+        except Exception:
+            mark(error_category="render_launch")
+            raise
         try:
             context = await browser.new_context(
-                user_agent=USER_AGENT, service_workers="block", accept_downloads=False
+                user_agent=USER_AGENT,
+                service_workers="block",
+                accept_downloads=False,
+                java_script_enabled=True,
             )
             tab = await context.new_page()
 
@@ -49,7 +77,7 @@ async def render(page: Page, access: Access):
                         "xhr",
                         "stylesheet",
                     } and origin(parse(request.url)) == origin(parse(page.url)):
-                        asset = await access.get(request.url, resource=True)
+                        asset = await access.get(request.url, resource=True, timeout=4)
                     else:
                         return await route.abort()
                     await route.fulfill(
@@ -62,15 +90,16 @@ async def render(page: Page, access: Access):
             await context.route_web_socket("**/*", lambda ws: ws.close())
             await tab.goto(page.url, wait_until="domcontentloaded", timeout=5000)
             try:
-                await tab.wait_for_function(
-                    """() => document.body && document.body.innerText.trim().length > 0
-                    && !document.querySelector('main [aria-busy="true"], main[aria-busy="true"]')
-                    && !/^loading[. …]*$/i.test(document.body.innerText.trim())""",
-                    timeout=3000,
-                )
+                await tab.wait_for_function(READY_SCRIPT, timeout=3500)
                 await tab.wait_for_load_state("networkidle", timeout=1500)
             except BrowserTimeout:
                 pass
             return await tab.content()
+        except Exception:
+            mark(error_category="render")
+            raise
         finally:
-            await browser.close()
+            try:
+                await browser.close()
+            except Exception:
+                pass

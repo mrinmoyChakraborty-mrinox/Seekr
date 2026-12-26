@@ -13,6 +13,20 @@ _active = ContextVar("request_metrics", default=None)
 _lock = Lock()
 _ids = count(1)
 
+# Only allowlisted, non-sensitive scalar counters/timings are recorded here.
+_SAFE_FIELDS = {
+    "source_format",
+    "document_bytes",
+    "table_count",
+    "detected_year_count",
+    "cache_hit",
+    "render_attempted",
+    "login_attempted",
+    "login_succeeded",
+    "error_category",
+    "parse_stage",
+}
+
 
 def source_status(status):
     record = _active.get()
@@ -26,8 +40,48 @@ def source_status(status):
 
 def extracted(n):
     record = _active.get()
-    if record is not None:
+    if record is not None and isinstance(n, int):
         record["extracted_slices"] = n
+
+
+def mark(**fields):
+    """Attach allowlisted local telemetry without ever logging inputs."""
+    record = _active.get()
+    if record is None:
+        return
+    for key, value in fields.items():
+        if key not in _SAFE_FIELDS:
+            continue
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            record[key] = value
+
+
+def add_ms(field, seconds):
+    record = _active.get()
+    if record is None or field not in {
+        "dns_ms",
+        "fetch_ms",
+        "parse_ms",
+        "render_ms",
+        "ranking_ms",
+    }:
+        return
+    try:
+        amount = max(0.0, float(seconds) * 1000.0)
+    except (TypeError, ValueError):
+        return
+    record[field] = round(float(record.get(field, 0.0)) + amount, 2)
+
+
+def error_category(value, *, only_if_unset=False):
+    if not isinstance(value, str) or len(value) > 40:
+        return
+    record = _active.get()
+    if record is None:
+        return
+    if only_if_unset and record.get("error_category") not in (None, "none"):
+        return
+    record["error_category"] = value
 
 
 def _write(record):
@@ -55,13 +109,36 @@ class Diagnostics:
         ):
             return await self.app(scope, receive, send)
         started = time.perf_counter()
+        request_id = next(_ids)
         entry = dict(
-            id=next(_ids),
+            id=request_id,
+            request_id=request_id,
             time_ms=time.time_ns() // 1000000,
             endpoint=path,
             status=500,
             source_statuses=[],
+            source_status=None,
+            source_format=None,
             error="internal",
+            error_category="none",
+            total_ms=0.0,
+            dns_ms=0.0,
+            fetch_ms=0.0,
+            parse_ms=0.0,
+            render_ms=0.0,
+            ranking_ms=0.0,
+            document_bytes=0,
+            table_count=0,
+            detected_year_count=0,
+            extracted_slices=0,
+            returned_slices=0,
+            cache_hit=False,
+            render_attempted=False,
+            login_attempted=False,
+            login_succeeded=False,
+            warnings=[],
+            warning_codes=[],
+            estimated_tokens=0,
         )
         token = _active.set(entry)
         body = bytearray()
@@ -85,6 +162,8 @@ class Diagnostics:
                     if code in (None, "blocked", "internal", "not_found", "unsupported")
                     else "other"
                 )
+                if code and entry.get("error_category") in (None, "none"):
+                    entry["error_category"] = code
                 entry["warnings"] = [
                     w["code"]
                     for w in data.get("warnings", [])
@@ -98,6 +177,7 @@ class Diagnostics:
                         "other",
                     )
                 ]
+                entry["warning_codes"] = entry["warnings"]
                 if "results" in data:
                     entry["results"] = len(data["results"])
                 if "outline" in data:
@@ -108,7 +188,12 @@ class Diagnostics:
                     entry["slice_tokens"] = (len(data["content"]) + 3) // 4
             except (ValueError, TypeError, AttributeError, KeyError):
                 entry["error"] = "internal"
+                entry["error_category"] = "serialization"
         finally:
             _active.reset(token)
             entry["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
+            entry["total_ms"] = entry["elapsed_ms"]
+            if entry["source_statuses"]:
+                entry["source_status"] = entry["source_statuses"][-1]
+            entry["warning_codes"] = list(entry.get("warnings", []))
             _write(entry)

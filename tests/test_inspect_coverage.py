@@ -252,3 +252,161 @@ def test_inspect_fetch_recovery(monkeypatch, fault):
         assert calls == ["GET"] and "error" in result
     else:
         assert calls == ["GET", "GET"] and result["outline"][0]["title"] == "Recovered"
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<main><p>Public post</p>8 replies. You must sign in before you can read them.</main>",
+        "<h1>Sign in</h1><p>Enter your email to continue</p><form><input type=email></form>",
+        '<p>Public post</p><div data-auth-required="true"><p>Restricted answer</p></div>',
+        '<p>Public post</p><section data-access="members">Restricted answer</section>',
+        '<p>Public post</p><ul><li data-auth="required">Restricted answer</li></ul>',
+        '<p>Public post</p><p data-access="authenticated">Restricted answer</p>',
+    ],
+)
+def test_gate_redaction(inspect_page, html):
+    result, read = inspect_page(html, "post")
+    assert "login_required" in {w["code"] for w in result["warnings"]}
+    content = " ".join(read(item) for item in result["outline"])
+    assert "Restricted answer" not in content
+    if "Public post" in html:
+        assert "Public post" in content
+
+
+def test_nested_layout_grid(inspect_page):
+    result, read = inspect_page(
+        "<table><tr><td><table><tr><th>Country</th><th>Gold</th><th>Silver</th></tr><tr><td>Country A</td><td>4</td><td>8</td></tr></table></td></tr></table>",
+        "Country A silver",
+    )
+    assert len(result["outline"]) == 1
+    assert read(result["outline"][0]) == "Country | Gold | Silver\nCountry A | 4 | 8"
+
+
+def test_split_periods(inspect_page):
+    html = (
+        "<h2>Financial position (USD millions)</h2><p>At December 31</p><table><tr><td>December 31,</td></tr><tr><td>Metric</td><td>2023</td><td>2022</td></tr>"
+        + "<tr><td>Other operating expenditures</td><td>123</td><td>456</td></tr>" * 220
+        + "<tr><td>Inventory</td><td>54</td><td>50</td></tr></table>"
+    )
+    result, read = inspect_page(html, "Inventory as of 2023 and 2022")
+    text = read(result["outline"][0])
+    for value in [
+        "USD millions",
+        "December 31",
+        "Metric | 2023 | 2022",
+        "Inventory | 54 | 50",
+    ]:
+        assert value in text
+
+
+def test_statement_beats_keyword_overlap(inspect_page):
+    def table(title, labels):
+        return (
+            "<h2>"
+            + title
+            + "</h2><table><tr><th>Metric</th><th>2023</th><th>2022</th></tr>"
+            + "".join(
+                f"<tr><td>{label}</td><td>33</td><td>12</td></tr>" for label in labels
+            )
+            + "</table>"
+        )
+
+    html = table(
+        "Consolidated balance sheets (USD millions)",
+        ["Cash and cash equivalents", "Short-term investments"],
+    ) + table(
+        "Cash flows",
+        [
+            "Change in cash and cash equivalents",
+            "Proceeds from short-term investments",
+            "Annual report adjustments",
+        ],
+    )
+    result, read = inspect_page(
+        html,
+        "From the annual report consolidated balance sheets give cash and cash equivalents and short-term investments for 2023 and 2022 in millions",
+    )
+    text = read(result["outline"][0])
+    assert "Cash and cash equivalents | 33" in text and "Proceeds" not in text
+
+
+def test_pending_replies_with_table(inspect_page, monkeypatch):
+    render = AsyncMock(
+        return_value="<main><p>Public post</p>Sign in to see the replies</main>"
+    )
+    monkeypatch.setattr("app.outline.render", render)
+    result, _ = inspect_page(
+        '<table><tr><td>Stats</td></tr></table><div aria-busy="true"></div><script src="/app.js"></script>',
+        "replies",
+    )
+    render.assert_awaited_once()
+    assert "login_required" in {w["code"] for w in result["warnings"]}
+
+
+def test_pdf_metrics(inspect_page):
+    from app.outline import pdf_blocks
+
+    html = "".join(
+        pdf_blocks(
+            [
+                "In millions",
+                "Metric    2024    2023",
+                "Inventory    125    99",
+                "Total current assets    305    270",
+                "Remaining prose",
+            ]
+        )
+    )
+    result, read = inspect_page(html, "inventory and total current assets 2024 2023")
+    text = read(result["outline"][0])
+    assert (
+        "Metric | 2024 | 2023" in text
+        and "Inventory | 125 | 99" in text
+        and "In millions" in text
+    )
+
+
+@pytest.mark.parametrize(
+    "policy,count",
+    [
+        ("public, max-age=45", 1),
+        ("no-cache, max-age=45", 2),
+        ("private", 2),
+        ("no-store", 2),
+    ],
+)
+def test_snapshot_policy_and_timings(monkeypatch, tmp_path, policy, count):
+    import httpx
+    import json
+    from app import diagnostics
+    from tests.test_backend import mock_http
+
+    log = tmp_path / "requests.jsonl"
+    monkeypatch.setenv("SEEKR_DIAGNOSTICS", "1")
+    monkeypatch.setattr(diagnostics, "LOG", log)
+    calls = []
+
+    def handler(req):
+        calls.append(req.method)
+        return httpx.Response(
+            200,
+            headers={"Cache-Control": policy, "Content-Type": "text/html"},
+            content=b"<h1>Test report</h1><p>Original text</p>",
+        )
+
+    mock_http(monkeypatch, handler)
+    base = dict(BASE, url=URL + "/cache/" + str(count) + policy.split(",")[0])
+    with TestClient(app) as c:
+        item = c.post("/inspect", json=dict(base, query="report")).json()["outline"][0]
+        assert (
+            "Original text"
+            in c.post("/open", json=dict(base, slice_id=item["slice_id"])).json()[
+                "content"
+            ]
+        )
+    assert len(calls) == count
+    inspect, opened = map(json.loads, log.read_text().splitlines())
+    assert inspect["ranking_ms"] > 0 and inspect["parse_ms"] > 0
+    if count == 1:
+        assert opened["cache_hit"]
