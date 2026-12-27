@@ -13,16 +13,17 @@ from ipaddress import ip_address
 from pathlib import Path
 from threading import Lock
 from time import monotonic, time, perf_counter
-from urllib.parse import unquote, urljoin
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
 from dotenv import dotenv_values
 
+from . import diagnostics
 from .access import SITE, Access, origin, parse
 from .ranking import (ANNUAL, DOCS, FINANCIAL, ROLE_TERMS, encode, evidence_needs,
                       history_intent, identity, legal_request, listing, normalize,
-                      publication, rank, role_terms, software_release, words)
+                      publication, question_parts, rank, role_terms, software_release, words)
 from .schemas import Failure, FindRequest, FindResponse
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -147,7 +148,7 @@ def site_counts(stage, fmt, **counts):
         logger.info("find benchmark %s %s", stage, json.dumps({"format": fmt, **counts}))
 
 
-async def site_search(url, account=None, *, stats=None):
+async def site_search(url, account=None, *, query=None, stats=None):
     target = parse(url)
     if (
         target.scheme != "https"
@@ -160,11 +161,14 @@ async def site_search(url, account=None, *, stats=None):
     if account and access.account is None:
         raise Failure("blocked")
     count(site_requests=1)
+    access.capture_empty_search = stats is not None and diagnostics.capture_enabled()
     try:
         # Preserve the supplied request target, including signed query strings.
         page = await access.get(url, resource=True)
     except Failure as exc:
         if exc.code == "not_found":
+            if stats is not None:
+                stats["response"] = getattr(access, "missing_search_page", None)
             return []
         raise
     if page.status in (401, 403):
@@ -172,6 +176,8 @@ async def site_search(url, account=None, *, stats=None):
     if len(page.body) > 2_000_000:
         raise Failure("unsupported")
     stats = stats if stats is not None else {}
+    if access.capture_empty_search:
+        stats["response"] = page
     fmt = "json" if page.body.removeprefix(b"\xef\xbb\xbf").lstrip().startswith((b"{", b"[")) else "html"
     site_counts("fetch", fmt, responses=1, response_bytes=len(page.body))
     rows = await asyncio.to_thread(site_rows, page.body, page.url, stats)
@@ -187,7 +193,49 @@ async def site_search(url, account=None, *, stats=None):
         body = html.encode("utf-8")
         if len(body) <= 2_000_000:
             rows = await asyncio.to_thread(site_rows, body, page.url, stats, rendered=True)
+    if not rows and query:
+        # Retry once only when the exact supplied endpoint yielded no candidates.
+        try:
+            target_url = await asyncio.to_thread(query_url, page, query)
+        except (Failure, ValueError):
+            target_url = None
+        if target_url:
+            try:
+                answer = await access.get(target_url, resource=True)
+                if answer.status == 200 and len(answer.body) <= 2_000_000:
+                    rows = await asyncio.to_thread(site_rows, answer.body, answer.url, stats)
+                site_counts("query", stats.get("format", "empty"), rows=len(rows))
+            except (Failure, ValueError, httpx.HTTPError):
+                site_counts("query", "empty", failed=1)
     return rows
+
+
+def query_url(page, query):
+    """Use the page's own GET search form if it has one, otherwise add q=."""
+    base, name, fixed = page.url, "q", []
+    aliases = {"q", "query", "search", "term", "keywords", "keyword", "s"}
+    if aliases.intersection(parse_qs(urlsplit(base).query)):
+        return None
+    for form in BeautifulSoup(page.body, "html.parser").find_all("form"):
+        if form.select_one('input[type="password" i]'):
+            continue
+        box = form.select_one('input[type="search"][name], input[type="text"][name], input[name]:not([type])')
+        if not box or not box["name"]:
+            continue
+        if not (box.get("type", "").lower() == "search" or form.get("role") == "search"
+                or box["name"].lower() in aliases):
+            continue
+        if form.get("method", "get").lower() == "get":
+            base, name = urljoin(page.url, form.get("action") or page.url), box["name"]
+            if origin(parse(base)) != origin(parse(page.url)):
+                return None
+            fixed = [(i["name"], i.get("value", "")) for i in form.select('input[type="hidden"][name]')
+                     if i["name"] != name and not i.has_attr("disabled")]
+            break
+    base = base.split("#")[0]
+    if (aliases | {name}).intersection(parse_qs(urlsplit(base).query)):
+        return None
+    return base + ("&" if "?" in base else "?") + urlencode(fixed + [(name, query)])
 
 
 def json_entries(node, depth=0, in_results=False):
@@ -307,7 +355,15 @@ def site_rows(body, url, stats=None, *, rendered=False):
             continue
         try:
             dest = urljoin(url, row["url"].strip().replace(" ", "%20"))
-            if identity(dest) and origin(target) == origin(parse(dest)):
+            found = parse(dest)
+            # Scope this exception to returned links only. Requests, cookies
+            # and search form actions remain bound to their original origin.
+            test_site = (
+                target.scheme == found.scheme == "https"
+                and target.port is None and found.port is None
+                and SITE.fullmatch(target.host) and SITE.fullmatch(found.host)
+            )
+            if identity(dest) and (origin(target) == origin(found) or test_site):
                 try:
                     score = float(row.get("score") or 0)
                 except (ValueError, TypeError, OverflowError):
@@ -540,10 +596,16 @@ def linked_name(results, query=""):
         ]
     candidates = set()
     for row in results:
-        if listing(identity(row.url)):
+        if isinstance(row, dict):
+            key = identity(row.get("url"))
+            fields = (row.get("content") or row.get("snippet") or row.get("description"), row.get("title"))
+        else:
+            key = identity(row.url)
+            fields = (row.why, getattr(row, "title", ""))
+        if not key or listing(key):
             continue
-        for text in (row.why, getattr(row, "title", "")):
-            text = normalize(text)
+        for text in fields:
+            text = normalize(text or "")
             for pattern in patterns:
                 for match in pattern.finditer(text):
                     if re.search(r"\b(?:not|never)\s+$", text[:match.start()], re.I):
@@ -609,12 +671,22 @@ def rewrite(query, role):
     return query + " " + " ".join(additions) if additions else query
 
 
-def site_fallback(candidates, days):
-    """Keep site order when the ranker has no usable relevance or date signal."""
+def site_fallback(candidates, query, days, trace):
+    """Recover sparse site links only after date checks and a topical path match."""
+    terms = words(query) - set("a an the of as on and in for to when where who what is are was were how did".split())
+    terms = {word for word in terms if len(word) >= 3 and not word.isdigit()}
     today = date.today()
     results, seen = [], set()
-    for row in candidates:
+    for index, row in enumerate(candidates):
+        if trace.get(index, {}).get("status") != "no relevance":
+            continue
+        if (row.get("title") and row["title"] != row["url"]) or any(
+            row.get(k) for k in ("content", "snippet", "description")
+        ):
+            continue
         key = identity(row["url"])
+        if not key or not terms.intersection(words(unquote(key[3]).replace("_", " "))):
+            continue
         if key in seen:
             continue
         day = publication(row)
@@ -648,7 +720,7 @@ def ranked_response(candidates, query, role, days, trace=None, *, public=False, 
                     over_limit=counts["not selected"])
         fallback = not results and bool(candidates)
         if fallback:
-            results = site_fallback(candidates, days)
+            results = site_fallback(candidates, query, days, trace)
         try:
             response = FindResponse(results=results)
         except ValueError:
@@ -742,16 +814,24 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
     days = req.freshness.max_age_days if req.freshness else None
     if req.source:
         stats = {}
-        rows = await site_search(req.source.search_url, req.account, stats=stats)
+        rows = await site_search(req.source.search_url, req.account, query=query, stats=stats)
         fmt = stats.get("format", "empty")
         candidates = safe_candidates(rows)
         site_counts("safe_candidates", fmt, valid=len(candidates), dropped=len(rows) - len(candidates))
-        return await asyncio.to_thread(ranked_response, candidates, query, req.role, days,
-                                       site_format=fmt)
+        response = await asyncio.to_thread(ranked_response, candidates, query, req.role, days,
+                                           site_format=fmt)
+        if not response.results:
+            diagnostics.empty_search(req, stats.get("response"))
+        return response
     if req.account is not None:
         raise Failure("blocked")
     enabled = os.getenv("FIND_REWRITE", "1").strip().lower() not in {"0", "false", "off", "no"}
     first_query, followup = focused_searches(query) if enabled else (query, None)
+    multi = enabled and not (req.role or legal_request(query) or software_release(query)
+                             or ANNUAL.search(query.casefold()))
+    parts = question_parts(query) if multi else ()
+    if parts:
+        first_query, followup = parts
     depth = search_depth(query, days)
     rows, retried = await initial_search(first_query, depth, deadline)
     trace = {}
@@ -760,7 +840,17 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
         diagnostic["scores"] = [dict(url=row["url"], **trace[i]) for i, row in enumerate(candidates)]
         diagnostic["primary"] = primary
         diagnostic["first"] = [r.get("url") for r in rows if isinstance(r, dict)]
-    if primary and followup and not followup.endswith("official stable release announcements"):
+    person = None
+    if (multi and not parts and not retried and followup and followup.endswith(" biography date of birth")
+            and any(re.search(pattern, query, re.I) for pattern in PERSON_LINKS)):
+        # Search the complete first-pass snippets before ranking truncates evidence.
+        person = linked_name(candidates, query)
+        if not person:
+            if diagnostic is not None:
+                diagnostic["decision"] = "no confident linked name"
+            return first
+        followup = f'"{person}" biography date of birth'
+    if not (parts or person) and primary and followup and not followup.endswith("official stable release announcements"):
         # A direct answer to both parts makes another call unnecessary.
         evidence = " ".join(r.title + " " + r.why for r in first.results).casefold()
         if "biography" in followup:
@@ -777,7 +867,7 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
     ))
     if role_satisfied:
         followup = None
-    elif enabled and not retried and not legal_request(query):
+    elif enabled and not retried and not legal_request(query) and not (parts or person):
         needs_name = followup and followup.endswith(" biography date of birth")
         followup = complementary_search(query, req.role, followup, first.results)
         if needs_name and not followup:
@@ -811,7 +901,7 @@ async def _find(req: FindRequest, *, diagnostic=None) -> FindResponse:
             if not additions:
                 return first
             if followup and "biography" in followup:
-                name = linked_name(first.results, query)
+                name = person or linked_name(first.results, query)
                 additions = [dict(row, _linked_name=name) for row in additions]
             combined = candidates + additions
             merged = await asyncio.to_thread(ranked_response, combined, query, req.role, days, trace=trace, public=True)

@@ -74,7 +74,11 @@ class HTTPTests(unittest.TestCase):
                     ),
                 ).json()
                 self.assertEqual(reply, {"results": []})
-                fetch.assert_awaited_once_with(target, resource=True)
+                # The exact URL first, then one retry that carries the query.
+                asked = [c.args[0] for c in fetch.await_args_list]
+                self.assertEqual(len(asked), 2)
+                self.assertEqual(asked[0], target)
+                self.assertTrue(asked[1].startswith(target + "&q="))
             provider.assert_not_called()
 
 

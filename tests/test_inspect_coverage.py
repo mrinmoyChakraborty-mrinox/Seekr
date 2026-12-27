@@ -45,7 +45,7 @@ def test_general_query_keeps_final_total(inspect_page):
         + '<tr><td>Grand total</td><td>5098500</td></tr></table><p id="units">Units: thousands</p>'
     )
     result, read = inspect_page(html, "inventory 2024")
-    assert len(result["outline"]) <= 15
+    assert len([s for s in result["outline"] if not s["slice_id"].startswith("digest-")]) <= 15
     last = next(item for item in result["outline"] if "Grand total" in item["title"])
     content = read(last)
     assert "Grand total | 5098500" in content and "Units: thousands" in content

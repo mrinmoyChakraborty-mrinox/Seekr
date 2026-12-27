@@ -1,6 +1,9 @@
-"""Local, rotating JSONL diagnostics. Never log inputs, URLs or response text."""
+"""Local, rotating JSONL diagnostics. Only empty scoped searches include a redacted response preview."""
 
 import json
+import re
+from html import unescape
+from urllib.parse import parse_qsl, unquote, urlsplit
 import os
 import time
 from contextvars import ContextVar
@@ -82,6 +85,99 @@ def error_category(value, *, only_if_unset=False):
     if only_if_unset and record.get("error_category") not in (None, "none"):
         return
     record["error_category"] = value
+
+
+PREVIEW_LIMIT = 20 * 1024
+
+
+def capture_enabled():
+    return _active.get() is not None
+
+
+def _redact_preview(raw, request):
+    # Decode common escapes before filtering, including truncated responses.
+    text = raw[:PREVIEW_LIMIT].decode("utf-8", "ignore")
+    text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), text)
+    text = unescape(unquote(text.replace(r"\/", "/")))
+    url = request.source.search_url
+    secrets = [
+        url,
+        urlsplit(url).hostname,
+        request.query,
+        *[v for _, v in parse_qsl(urlsplit(url).query) if len(v) > 3],
+        os.getenv("TAVILY_API_KEY"),
+        os.getenv("TEAM_PASS"),
+        os.getenv("TEAM_PASSWORD"),
+    ]
+    if request.account:
+        secrets.extend(request.account.model_dump().values())
+        for pair in request.account.cookie.split(";"):
+            secrets.append(pair.partition("=")[2].strip())
+    text = re.sub(
+        r"""(?i)(?:https?://|//|/run#)[^\s<>"']+|(?<![\w.-])[\w.-]+\.sites\.hack\.produck\.dev""",
+        "[URL]",
+        text,
+    )
+    # Drop scripts, comments, forms and header lines, even at the cutoff.
+    text = re.sub(
+        r"(?is)<!--.*?(?:-->|\Z)|<(script|style|form)\b.*?(?:</\1\s*>|\Z)|<input\b[^>]*(?:>|\Z)",
+        "[REDACTED]",
+        text,
+    )
+    text = re.sub(
+        r"(?im)^[ \t]*(?:set-cookie|cookie|authorization)\s*:.*$", "[REDACTED]", text
+    )
+    text = re.sub(
+        r"""(?i)\b(?:password|passwd|cookie|authorization|api[_ -]?key|team[_ -]?pass(?:word)?|access[_-]?token|token|secret|sig|sid|csrf|session(?:id)?|value)\b["']?\s*[:=]\s*(?:"[^"]*(?:"|\Z)|'[^']*(?:'|\Z)|[^,\n}<]*)""",
+        "[REDACTED]",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\b(?:tvly-|sk-|bearer\s+)[\w.-]+|[0-9a-f-]{36}\.[\w-]{8,}",
+        "[REDACTED]",
+        text,
+    )
+    for secret in sorted(set(filter(None, secrets)), key=len, reverse=True):
+        text = text.replace(secret, "*")
+    return text.encode("utf-8", "ignore")[:PREVIEW_LIMIT].decode("utf-8", "ignore")
+
+
+def empty_search(request, page):
+    record = _active.get()
+    if record is None or page is None:
+        return
+    try:
+        media = (
+            (page.mime if page.source_type is None else page.source_type)
+            .split(";", 1)[0]
+            .strip()
+            .lower()
+        )
+        preview = dict(
+            status=page.status,
+            content_type=media
+            if re.fullmatch(r"[a-z0-9.+-]+/[a-z0-9.+-]+", media)
+            else "MISSING",
+        )
+        if (
+            media.startswith(
+                ("text/", "application/json", "application/xml", "application/xhtml")
+            )
+            or media.endswith(("+json", "+xml"))
+            or not media
+        ):
+            preview["body"] = _redact_preview(page.body, request)
+        else:
+            preview["body"] = "[NON-TEXT OMITTED]"
+        preview["truncated"] = len(page.body) > PREVIEW_LIMIT
+        record["empty_search"] = preview
+    except Exception:
+        # Never emit exception text or fall back to raw bytes.
+        record["empty_search"] = {
+            "status": page.status,
+            "body": "MISSING",
+            "content_type": "MISSING",
+        }
 
 
 def _write(record):

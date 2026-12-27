@@ -148,25 +148,32 @@ def fit_response(response, lines):
 
 async def open_page(req: OpenRequest) -> OpenResponse:
     snapshot = await load_snapshot(req)
-    piece = snapshot.lookup(req.slice_id)
-    nodes = snapshot.events[piece.start : piece.stop]
+    parts = snapshot.parts(req.slice_id)
     warnings = snapshot.warnings.copy()
-    if not piece.statuses:
+    if not any(piece.statuses for piece in parts):
         warnings = [warning for warning in warnings if warning.code != "outdated"]
-    if piece.info.kind == "table":
-        content = table_text(nodes[0])
-    elif piece.info.kind == "chart":
-        content, partial = chart_text(nodes[0])
-        if partial:
-            warnings.append(
-                Warning(code="partial", detail="Only the chart's readable evidence is available.")
-            )
-    else:
-        content = section_text(nodes)
+    blocks = []
+    for piece in parts:
+        nodes = snapshot.events[piece.start : piece.stop]
+        if piece.info.kind == "table":
+            text = table_text(nodes[0])
+        elif piece.info.kind == "chart":
+            text, partial = chart_text(nodes[0])
+            if partial:
+                warnings.append(
+                    Warning(code="partial", detail="Only the chart's readable evidence is available.")
+                )
+        else:
+            text = section_text(nodes)
+        if len(parts) > 1:
+            text = f"[{piece.info.title}]\n{text}"
+        blocks.append(text)
+    content = "\n\n".join(blocks)
+    digest = req.slice_id.startswith("digest-")
 
     response = OpenResponse(
-        slice_id=piece.info.slice_id,
-        kind=piece.info.kind,
+        slice_id=req.slice_id if digest else parts[0].info.slice_id,
+        kind="section" if digest else parts[0].info.kind,
         content=content,
         date=snapshot.published_on,
         warnings=warnings,

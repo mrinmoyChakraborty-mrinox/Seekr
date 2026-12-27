@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 
 from .diagnostics import Diagnostics
+from .trace import Trace
 from .discovery import find as find_handler
 from .evidence import open_page as open_handler
 from .find import make_router, router
@@ -32,6 +33,7 @@ def create_app(
     api = FastAPI(redirect_slashes=False, title="ContextLens")
 
     api.add_middleware(Diagnostics)
+    api.add_middleware(Trace)
     api.add_exception_handler(RequestValidationError, invalid)
     api.include_router(router if find is find_handler else make_router(find))
 

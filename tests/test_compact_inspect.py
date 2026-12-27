@@ -82,3 +82,26 @@ def test_filtered_slices_still_open(monkeypatch):
         assert last not in {r["slice_id"] for r in inspect("Clause0")}
         opened = client.post("/open", json=dict(BASE, slice_id=last)).json()
         assert opened["content"] == "Policy 31\nClause31 must not be removed."
+
+
+def test_wider_outline_is_opt_in(monkeypatch):
+    snap = snapshot(
+        "".join(
+            f"<h2>Part {i}</h2><p>Common word key{i}. {'margin' if i < 2 else ''}</p>"
+            for i in range(80)
+        )
+    )
+    for query, small, large in [
+        ("key79", 6, 20),
+        ("margin", 10, 30),
+        ("common", 15, 40),
+    ]:
+        monkeypatch.delenv("SEEKR_WIDE_OUTLINE", raising=False)
+        compact = snap.preview(query)
+        monkeypatch.setenv("SEEKR_WIDE_OUTLINE", "1")
+        wide = snap.preview(query)
+        assert len(compact.outline) == small and len(wide.outline) == large
+        assert compact.outline[0] == wide.outline[0]
+        assert len(wide.model_dump_json().encode()) <= 65536
+        assert all(snap.lookup(row.slice_id) for row in wide.outline)
+    assert len(snap.preview("common and word").outline) == 40

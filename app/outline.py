@@ -2,6 +2,7 @@ from copy import deepcopy
 from itertools import groupby
 from urllib.parse import unquote
 import asyncio
+import os
 import socket
 import hashlib
 import hmac
@@ -589,6 +590,11 @@ def extract_entities(query):
     return entities
 
 
+DIGEST_PAGE = 2000  # tokens: shorter pages don't need a combined entry
+DIGEST_TOKENS = 1500
+DIGEST_PARTS = 5
+
+
 @dataclass
 class Piece:
     info: Slice
@@ -755,6 +761,40 @@ class Snapshot:
         ]
         return sorted(scored, key=lambda match: match[1], reverse=True)
 
+    def digest(self, scored, terms):
+        """One entry joining the best passages of a long page, or None."""
+        total = sum(p.info.tokens for p in self.pieces.values())
+        if total < DIGEST_PAGE or os.getenv("SEEKR_DIGEST") == "0":
+            return None
+        budget = min(DIGEST_TOKENS, total * 2 // 5)
+        parts, used = [], 0
+        for piece, score, _ in scored:
+            # Skip mastheads and stubs: they match the title but answer nothing.
+            if score <= 0 or piece.info.tokens < 60 or used + piece.info.tokens > budget:
+                continue
+            parts.append(piece)
+            used += piece.info.tokens
+            if len(parts) == DIGEST_PARTS:
+                break
+        if len(parts) < 2:
+            return None
+        text = " ".join(visible(x) for x in self.events[parts[0].start : parts[0].stop])
+        title = "Most relevant passages combined: " + snippet(clean(text), terms, 90)
+        slice_id = "digest-" + "-".join(p.info.slice_id[:16] for p in parts)
+        return Slice(slice_id=slice_id, title=title, kind="section", tokens=used)
+
+    def parts(self, slice_id):
+        """The pieces behind a digest ID, or the single piece behind any other."""
+        if not slice_id.startswith("digest-"):
+            return [self.lookup(slice_id)]
+        found = []
+        for prefix in slice_id.split("-")[1:][:DIGEST_PARTS]:
+            matches = [p for key, p in self.pieces.items() if key.startswith(prefix)]
+            if len(prefix) != 16 or len(matches) != 1:
+                raise Failure("not_found")
+            found.append(matches[0])
+        return found
+
     def preview(self, query):
         words = re.findall(r"\w+", query.casefold())[:128]
         terms = set(words)
@@ -770,8 +810,30 @@ class Snapshot:
         else:
             selected = select_outline([(p, 0, set()) for p in self.pieces.values()])
         items = [outline_entry(piece, terms) for piece in selected]
+        # "Opinion [Part 7/13]" says nothing about its content, so add a preview.
+        names = Counter(PART.sub("", p.info.title) for p in self.pieces.values())
+        for n, piece in enumerate(selected):
+            name = PART.sub("", piece.info.title)
+            if piece.info.kind == "section" and (names[name] > 1 or name == "Overview"):
+                text = " ".join(
+                    x.get_text(" ", strip=True) if isinstance(x, Tag) else str(x)
+                    for x in self.events[piece.start : piece.stop]
+                )
+                hint = snippet(clean(text), terms)
+                if hint:
+                    title = f"{items[n].title[:80]}: {hint}"
+                    items[n] = items[n].model_copy(update={"title": title})
+        partial = len(items) < len(self.pieces)
+        # Agents usually open only the first entry, so make that one hold evidence.
+        digest = None
+        if words:
+            # Follow the outline's order, so requested figures and years come first.
+            score = {p.info.slice_id: value for p, value, _ in scored}
+            digest = self.digest([(p, score[p.info.slice_id], None) for p in selected], terms)
+        if digest:
+            items = [digest, *items]
         reply = InspectResponse(outline=items, warnings=self.warnings.copy())
-        if len(items) < len(self.pieces):
+        if partial:
             reply.warnings.append(
                 Warning(
                     code="partial",
@@ -913,21 +975,23 @@ def cover_rows(scored, selected, terms, query=None):
     unique = {}
     for piece in [*first, *priority, *selected]:
         unique.setdefault(piece.info.slice_id, piece)
-    return list(unique.values())[:20]
+    return list(unique.values())[:max(20, len(selected))]
 
 
 def select_outline(scored):
     """Limit the response only. All snapshot IDs remain available to /open."""
-    if len(scored) <= 6:
+    # Keep the wider experiment independent of benchmark-site discovery.
+    wide = os.getenv("SEEKR_WIDE_OUTLINE") == "1"
+    if len(scored) <= (20 if wide else 6):
         return [p for p, _, _ in scored]
     best = scored[0][1]
     # Ties and weak matches need more alternatives than a single clear hit.
     if not best or scored[5][1] >= 0.8 * best:
-        limit = 15
+        limit = 40 if wide else 15
     elif scored[1][1] >= 0.65 * best:
-        limit = 10
+        limit = 30 if wide else 10
     else:
-        limit = 6
+        limit = 20 if wide else 6
     # Keep the first three in order. Reserve space for complementary terms
     # (e.g. a second year or entity) before filling with further near-matches.
     chosen = {0, 1, 2}
@@ -953,6 +1017,25 @@ def select_outline(scored):
             break
         chosen.add(i)
     return [scored[i][0] for i in sorted(chosen)]
+
+
+PART = re.compile(r"\s*\[Part \d+/\d+\].*$")
+
+
+def snippet(text, terms, size=110):
+    """The sentence sharing the most words with the query, cut to size."""
+    wanted = {t for t in terms if len(t) > 2} - {"the", "and", "for", "what", "does", "that"}
+
+    def hits(sentence):
+        return len(wanted & set(re.findall(r"\w+", sentence.casefold())))
+
+    best = max(re.split(r"(?<=[.!?])\s+", text), key=hits)
+    if len(best) > size:
+        found = [m.start() for m in re.finditer(r"\w+", best) if m[0].casefold() in wanted]
+        # Start at the densest group of query words.
+        start = max(found, key=lambda i: hits(best[i : i + size]), default=0)
+        best = best[start : start + size].rsplit(" ", 1)[0]
+    return best
 
 
 def outline_entry(piece, terms):

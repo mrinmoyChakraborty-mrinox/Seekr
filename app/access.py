@@ -13,7 +13,7 @@ from urllib.parse import urljoin
 
 import httpx
 
-from .diagnostics import add_ms, error_category, mark, source_status
+from .diagnostics import PREVIEW_LIMIT, add_ms, error_category, mark, source_status
 from .schemas import Account, Failure, web_url
 
 # Optional public project URL or operator email, never benchmark credentials.
@@ -95,6 +95,7 @@ class Page:
 
     reusable: bool = False
     fresh_until: float = 0.0
+    source_type: str | None = None
 
     def text(self):
         encoding = httpx.Response(200, headers={"content-type": self.mime}).encoding
@@ -218,6 +219,26 @@ class Access:
                             form = None
                             continue
                         if status in (404, 410):
+                            if (
+                                getattr(self, "capture_empty_search", False)
+                                and resource
+                                and raw == str(self.start)
+                            ):
+                                data = bytearray()
+                                mime = response.headers.get("content-type", "")
+                                try:
+                                    async with asyncio.timeout(0.25):
+                                        async for chunk in response.aiter_bytes():
+                                            data.extend(
+                                                chunk[: PREVIEW_LIMIT + 1 - len(data)]
+                                            )
+                                            if len(data) > PREVIEW_LIMIT:
+                                                break
+                                    self.missing_search_page = Page(
+                                        key, bytes(data), mime, status
+                                    )
+                                except Exception:
+                                    pass
                             raise Failure("not_found")
                         if status in (401, 403):
                             return Page(str(url), b"", "", status)
@@ -264,6 +285,7 @@ class Access:
                             status,
                             reusable,
                             expires,
+                            source_type=response.headers.get("content-type", ""),
                         )
                         if public:
                             update_validator(key, page, response.headers)
