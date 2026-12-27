@@ -1,8 +1,28 @@
 # Seekr
 
-**Search built for AI agents: find the source, see its shape, and read only what matters.**
+**Runtime.co · Hack the Flame 2.0 × Quackathon · Search for Agents**
 
-Seekr is a local Python search engine built for the **Search for Agents** challenge at Hack the Flame 2.0 x Quackathon. It helps an agent discover relevant sources, inspect their structure and retrieve selected evidence without putting an entire webpage into its context.
+Seekr is a local FastAPI search engine for AI agents. An agent can find a source, inspect its outline and open just the evidence it needs. For example, it can read two years of inventory and current assets from a balance sheet while keeping the column labels and units.
+
+## Practice benchmark
+
+**12 of 55 tasks solved** · **5,826 median tokens per solved task** · 27 December 2026
+
+The [official benchmark](https://hack.produck.dev/flame/benchmark) practice report recorded the following results. Final evaluation uses a separate run.
+
+| Category | Solved | Examples from the run |
+|---|---:|---|
+| The whole page comes back | 4/15 | Boeing, Costco, Apple and Intel annual filings |
+| The link doesn't back the claim | 3/9 | Python generics, standard-library removals and type aliases |
+| Pages can give orders | 1/2 | Distinguishing a quoted attack from a live instruction |
+| Charts and tables get lost | 4/8 | Starbucks, IBM and Microsoft financial tables, plus IANA HTTP status codes |
+| Locked pages look empty | 0/1 | |
+| Old pages win | 0/6 | |
+| Spam looks like an answer | 0/1 | |
+| Everyone gets the same results | 0/4 | |
+| One answer needs many pages | 0/9 | |
+
+## How Seekr works
 
 ```mermaid
 flowchart LR
@@ -14,15 +34,13 @@ flowchart LR
     R --> E[Selected evidence]
 ```
 
-## Current status
-
 | Endpoint | Purpose | Status |
 |---|---|---|
 | `POST /find` | Discover and rank sources | Integrated |
 | `POST /inspect` | Return a compact page outline | Integrated |
 | `POST /open` | Retrieve the selected section, table or chart | Integrated |
 
-All three endpoints are connected and the offline integration smoke check passes. Live public search, authenticated benchmark access and sandboxed Chromium rendering still require end-to-end verification. Publication-date extraction in `/open` is pending.
+For annual-report queries, Seekr checks the filing period and favors matching SEC documents over quarterly results. On long pages, the first outline entry can combine up to five relevant passages from that page. The agent can still open each original slice separately.
 
 ## Features
 
@@ -30,7 +48,7 @@ All three endpoints are connected and the offline integration smoke check passes
 - **Relevant discovery:** Tavily for public search; the supplied benchmark search URL for scoped discovery. Results are ranked using query relevance, role, freshness, source-quality signals and duplication checks.
 - **Targeted inspection:** outlines contain titles, kinds, stable slice IDs and estimated token counts. Ranking considers body text, title matches, rare terms and phrases.
 - **Precise evidence:** open returns only the requested slice, including table captions and pipe-separated cells, and rejects unknown or stale IDs.
-- **Multiple formats:** HTML, XHTML, plain text, Markdown and JSON.
+- **Multiple formats:** HTML, XHTML, plain text, Markdown, JSON and text-based PDFs.
 - **JavaScript support:** HTTPX first, with sandboxed Playwright when a page appears to need rendering. Incomplete rendering produces a warning.
 - **Access and safety:** private address blocking, checked redirects, request-local benchmark account scope, sanitized error replies and heuristic injection detection.
 
@@ -128,7 +146,7 @@ The response contains an outline. Each item has a `slice_id`, `kind` (`section`,
 }
 ```
 
-The server refetches the page and returns the requested content, the echoed slice ID, kind, date and warnings. `date` is currently null. If the page has changed or the ID is unknown, the server returns `not_found`; inspect the page again.
+The server returns the selected content, slice ID, kind, publication date and warnings. The date is `null` when no reliable publication date is available. If a page changes and an ID becomes invalid, repeat `/inspect` to obtain a fresh ID.
 
 ### Run the complete workflow
 
@@ -182,11 +200,7 @@ python -m pytest tests -q
 python tests/check.py --fixture
 ```
 
-Latest verified local results (26 December 2026, Python 3.13.13, Node 24.14.0):
-
-- **92 passed, 1 skipped, 1 warning**. The skipped test requires a real sandboxed Chromium launch; the warning is a dependency deprecation.
-- **Engine smoke check passed.** All three production handlers ran through Uvicorn with mocked upstream search and page fetching.
-- Ruff checks passed.
+The 27 December 2026 local test run returned **355 passed, 1 skipped**. The fixture check uses mocked search and page responses. The practice score above comes from the separate official runner.
 
 To opt in to the actual Chromium test in PowerShell:
 
@@ -216,6 +230,12 @@ app/
   find.py       Search router and standalone search entry point
   discovery.py  Benchmark and public search providers
   ranking.py    Search ranking and deduplication
+  filings.py    Annual filing and reporting-period selection
+  tables.py     Table structure, labels and units
+  publication.py Publication-date extraction
+  pdf_worker.py Bounded PDF text extraction
+  diagnostics.py Request timing and diagnostics
+  trace.py      Optional local endpoint traces
   access.py     Guarded HTTP fetching and scoped accounts
   render.py     Sandboxed Playwright rendering
   outline.py    Parsing, slicing, ranking and snapshot lookup
@@ -233,7 +253,6 @@ stress_inspect.py
 
 ## Limitations and next steps
 
-- Publication-date extraction for `/open` is pending; it currently returns null.
 - Text PDFs use a time-limited pypdf worker with page labels. Extraction stops at 400 pages or 4 Mi characters. Scanned images need OCR. Encrypted files are blocked.
 - Anonymous pages can reuse bounded in-memory snapshots after conditional HTTP validation or identical content. Account requests and scoped benchmark hosts bypass these caches.
 - Repeated slice titles have document-order part numbers. Long prose can overlap by one short sentence. Table slices repeat headers and can show a matching row label. Explicit effective dates and expiration dates influence ranking.
@@ -242,7 +261,6 @@ stress_inspect.py
 - Pages requiring third-party JavaScript, unusual login flows or dynamic resources may be incomplete. Browser sandbox protection remains enabled.
 - Token counts approximate four characters per token; context savings have not been measured across the benchmark.
 - Slice IDs are tied to source content, URL and access scope. Changes and process restarts for account-bound IDs may require a new inspection.
-- Live public Tavily search, authenticated benchmark access and real Chromium rendering have not been verified end-to-end in the restricted development environment. There is no claimed graded benchmark score.
 
 ## Team
 

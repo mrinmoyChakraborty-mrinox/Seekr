@@ -24,6 +24,7 @@ from .access import SITE, Access, origin, parse
 from .ranking import (ANNUAL, DOCS, FINANCIAL, ROLE_TERMS, encode, evidence_needs,
                       history_intent, identity, legal_request, listing, normalize,
                       publication, question_parts, rank, role_terms, software_release, words)
+from .filings import filing_order
 from .schemas import Failure, FindRequest, FindResponse
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -791,7 +792,9 @@ async def initial_search(query, depth, deadline):
 
 async def find(req: FindRequest, *, diagnostic=None) -> FindResponse:
     if req.source:
-        return await _find(req, diagnostic=diagnostic)
+        reply = await _find(req, diagnostic=diagnostic)
+        reply.results = filing_order(req.query, reply.results)
+        return reply
     started = perf_counter()
     try:
         response = await _find(req, diagnostic=diagnostic)
@@ -801,6 +804,7 @@ async def find(req: FindRequest, *, diagnostic=None) -> FindResponse:
     except Exception as exc:
         metrics("request", started, error=category(exc))
         raise
+    response.results = filing_order(req.query, response.results)
     metrics("request", started, final=len(response.results))
     return response
 

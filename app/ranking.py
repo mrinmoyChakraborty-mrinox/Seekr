@@ -195,16 +195,8 @@ def query_date(query):
         rf"\b(?:as of|in (?:force|effect) on|effective on|(?:{policy}) on)\s+({DATE_TEXT})\b",
         query,
     )
-    query = normalize(query).casefold()
-    # Require an applicability phrase so "published on" and "released on" don't match.
-    policy = r"polic(?:y|ies)|regulations?|laws?|rules?"
-    match = re.search(
-        rf"\b(?:as of|in (?:force|effect) on|effective on|(?:{policy}) on)\s+({DATE_TEXT})\b",
-        query,
-    )
     # A balance sheet "as of" date describes the accounts, not publication.
     if (match and match[0].startswith("as of") and FINANCIAL.search(query)
-            and not re.search(rf"\b(?:{policy}|in effect|in force)\b", query)):
             and not re.search(rf"\b(?:{policy}|in effect|in force)\b", query)):
         return None
     return calendar_day(match[1], month_start=True) if match else None
@@ -738,12 +730,6 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
         if not parts and re.search(r"\bnamed (?:after|for|in honou?r of)\b", q) and terms & {"born", "birth"}:
             needs = {"namesake": r"\bnamed (?:after|for|in honou?r of)\b",
                      "birth": r"\b(?:born|birth|biography)\b"}
-    parts = ()
-    if public and not (role or legal or software or ANNUAL.search(q)):
-        parts = question_parts(query)
-        if not parts and re.search(r"\bnamed (?:after|for|in honou?r of)\b", q) and terms & {"born", "birth"}:
-            needs = {"namesake": r"\bnamed (?:after|for|in honou?r of)\b",
-                     "birth": r"\b(?:born|birth|biography)\b"}
     coverage = {}
     history = public and not software and history_intent(terms) and not ANNUAL.search(q)
     release_query = public and "release" in terms and bool(terms & {"notes", "stable", "latest"})
@@ -1000,7 +986,6 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
                 role_gains[index] = w["role"] * signals["role"]
         score = sum(w[k] * v for k, v in signals.items())
         if (needs or parts) and score > 0 and not listing(key) and not any(
-        if (needs or parts) and score > 0 and not listing(key) and not any(
             signals[k] for k in ("copied", "stale", "legacy", "preview", "language_mismatch",
                                  "stuffing", "wrong_period", "mismatch", "prerelease")
         ):
@@ -1027,29 +1012,7 @@ def rank(rows, query, role=None, days=None, today=None, *, trace=None, public=Fa
                     if subject and subject <= tokens:
                         coverage.setdefault(index, set()).add(number)
             elif linked or named or anchors & (tokens | words(host)):
-            if parts:
-                for number, clause in enumerate(parts):
-                    clause_terms = words(clause)
-                    subject = clause_terms - ROLE_STOPWORDS - {
-                        "who", "what", "when", "where", "which", "how", "did", "was", "were",
-                        "designed", "built", "opened", "open", "born", "founded", "created",
-                    }
-                    if not subject:
-                        subject = words(re.findall(r"\w+", clause)[-1])
-                    if "when" in clause_terms and not YEAR.search(text):
-                        continue
-                    if "designed" in clause_terms and not tokens & {"designed", "designer", "architect", "design"}:
-                        continue
-                    if "open" in clause_terms and not tokens & {"open", "opened", "opening", "inaugurated"}:
-                        continue
-                    if subject and subject <= tokens:
-                        coverage.setdefault(index, set()).add(number)
-            elif linked or named or anchors & (tokens | words(host)):
                 matches = {k for k, pattern in needs.items() if re.search(pattern, text)}
-                if "namesake" in needs and entity and not linked:
-                    matches.discard("birth")
-                if "namesake" in needs and linked and YEAR.search(text):
-                    matches.add("birth")
                 if "namesake" in needs and entity and not linked:
                     matches.discard("birth")
                 if "namesake" in needs and linked and YEAR.search(text):
